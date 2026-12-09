@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use crate::app::{App, InlineTarget};
+use crate::date::{classify_due_date, DueStatus};
 use crate::models::{FocusPane, Mode, Priority};
 use crate::tree::{
     selected_task_breadcrumb, workspace_active_count, workspace_completion_counts, FlatTaskItem,
@@ -48,7 +49,10 @@ fn render_workspaces(frame: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::default().fg(border_color));
 
     let inner_width = area.width.saturating_sub(2) as usize;
-    let inline_edit = app.inline_edit.as_ref().filter(|_| app.mode == Mode::InlineInput);
+    let inline_edit = app
+        .inline_edit
+        .as_ref()
+        .filter(|_| app.mode == Mode::InlineInput);
 
     let mut items: Vec<ListItem> = app
         .workspaces
@@ -69,7 +73,10 @@ fn render_workspaces(frame: &mut Frame, app: &App, area: Rect) {
             let line = Line::from(vec![
                 Span::raw(left),
                 Span::raw(" ".repeat(pad)),
-                Span::styled(format!("{count_str} "), Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{count_str} "),
+                    Style::default().fg(Color::DarkGray),
+                ),
             ]);
             ListItem::new(line)
         })
@@ -83,7 +90,10 @@ fn render_workspaces(frame: &mut Frame, app: &App, area: Rect) {
 
     if let Some(edit) = inline_edit {
         if matches!(edit.target, InlineTarget::CreateWorkspace) {
-            let line = Line::from(Span::raw(format!(" {}", edit.buffer.render_with_cursor('▏'))));
+            let line = Line::from(Span::raw(format!(
+                " {}",
+                edit.buffer.render_with_cursor('▏')
+            )));
             items.push(ListItem::new(line));
             selected_idx = Some(items.len() - 1);
         }
@@ -112,20 +122,34 @@ fn render_tasks(frame: &mut Frame, app: &App, area: Rect) {
         .current_workspace()
         .map(|w| w.name.as_str())
         .unwrap_or("Tasks");
+    let search_badge = if app.search_query.is_empty() {
+        String::new()
+    } else {
+        format!("[/{}] ", app.search_query)
+    };
     let right_title = format!(
-        " [Filter: {}] [Sort: {}] ",
+        " {search_badge}[Filter: {}] [Sort: {}] ",
         app.filter.label(),
         app.sort.label()
     );
 
     let block = Block::default()
         .title(Line::from(format!(" {ws_name} ")).left_aligned())
-        .title(Line::from(Span::styled(right_title, Style::default().fg(Color::DarkGray))).right_aligned())
+        .title(
+            Line::from(Span::styled(
+                right_title,
+                Style::default().fg(Color::DarkGray),
+            ))
+            .right_aligned(),
+        )
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color));
 
     let inner_width = area.width.saturating_sub(2) as usize;
-    let inline_edit = app.inline_edit.as_ref().filter(|_| app.mode == Mode::InlineInput);
+    let inline_edit = app
+        .inline_edit
+        .as_ref()
+        .filter(|_| app.mode == Mode::InlineInput);
 
     let mut items: Vec<ListItem> = app
         .visible_tasks
@@ -156,8 +180,14 @@ fn render_tasks(frame: &mut Frame, app: &App, area: Rect) {
                 after_visible_idx,
                 ..
             } => {
-                let insert_idx = after_visible_idx.map(|i| i + 1).unwrap_or(0).min(items.len());
-                items.insert(insert_idx, render_inline_new_task_row(*depth, &edit.buffer.render_with_cursor('▏')));
+                let insert_idx = after_visible_idx
+                    .map(|i| i + 1)
+                    .unwrap_or(0)
+                    .min(items.len());
+                items.insert(
+                    insert_idx,
+                    render_inline_new_task_row(*depth, &edit.buffer.render_with_cursor('▏')),
+                );
                 selected_idx = Some(insert_idx);
             }
             InlineTarget::CreateChildTask {
@@ -166,7 +196,10 @@ fn render_tasks(frame: &mut Frame, app: &App, area: Rect) {
                 ..
             } => {
                 let insert_idx = (after_visible_idx + 1).min(items.len());
-                items.insert(insert_idx, render_inline_new_task_row(*depth, &edit.buffer.render_with_cursor('▏')));
+                items.insert(
+                    insert_idx,
+                    render_inline_new_task_row(*depth, &edit.buffer.render_with_cursor('▏')),
+                );
                 selected_idx = Some(insert_idx);
             }
             _ => {}
@@ -274,15 +307,11 @@ fn render_task_row(
 }
 
 fn due_badge_color(due_date: Option<&str>, today: NaiveDate) -> Color {
-    let Some(parsed) = due_date.and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()) else {
-        return Color::DarkGray;
-    };
-    if parsed < today {
-        Color::Red
-    } else if parsed == today {
-        Color::Green
-    } else {
-        Color::Yellow
+    match classify_due_date(due_date, today) {
+        DueStatus::Overdue => Color::Red,
+        DueStatus::Today => Color::Green,
+        DueStatus::Future => Color::Yellow,
+        DueStatus::None => Color::DarkGray,
     }
 }
 
@@ -295,19 +324,42 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         Mode::Help => (" HELP ", Color::Cyan),
     };
 
-    let center_text = if let Some(msg) = &app.status_message {
-        format!(" {msg} ")
-    } else if let Some(ws) = app.current_workspace() {
-        if let Some(task_item) = app.current_task() {
-            format!(
-                " {} ",
-                selected_task_breadcrumb(&ws.name, &app.workspace_tasks, &task_item.task.id)
-            )
-        } else {
-            format!(" {} ", ws.name)
+    let center_text = match app.mode {
+        Mode::DateInput => {
+            let buf_text = app
+                .date_edit
+                .as_ref()
+                .map(|e| e.buffer.render_with_cursor('▏'))
+                .unwrap_or_default();
+            if let Some(msg) = &app.status_message {
+                format!(" Due: {buf_text}  ({msg}) ")
+            } else {
+                format!(" Due: {buf_text} ")
+            }
         }
-    } else {
-        String::new()
+        Mode::Search => {
+            format!(" /{} ", app.search_buffer.render_with_cursor('▏'))
+        }
+        _ => {
+            if let Some(msg) = &app.status_message {
+                format!(" {msg} ")
+            } else if let Some(ws) = app.current_workspace() {
+                if let Some(task_item) = app.current_task() {
+                    format!(
+                        " {} ",
+                        selected_task_breadcrumb(
+                            &ws.name,
+                            &app.workspace_tasks,
+                            &task_item.task.id
+                        )
+                    )
+                } else {
+                    format!(" {} ", ws.name)
+                }
+            } else {
+                String::new()
+            }
+        }
     };
 
     let (done, total) = app
@@ -517,5 +569,50 @@ mod tests {
         // Tab switches pane
         app.handle_key(key(KeyCode::Tab)).unwrap();
         assert_eq!(app.focus, FocusPane::Workspaces);
+    }
+
+    #[test]
+    fn renders_inline_date_and_search_modes_with_cursor() {
+        let db = Database::open_in_memory().unwrap();
+        let ws = &db.list_workspaces().unwrap()[0];
+        db.create_task(&NewTask {
+            workspace_id: ws.id.clone(),
+            parent_id: None,
+            title: "Alpha".into(),
+            position: 0,
+        })
+        .unwrap();
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let mut app = App::new_with_today(db, today).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        // InlineInput
+        app.handle_key(key(KeyCode::Char('a'))).unwrap();
+        app.handle_key(key(KeyCode::Char('B'))).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("INSERT"));
+        assert!(text.contains("B▏"));
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+
+        // DateInput with invalid message
+        app.handle_key(key(KeyCode::Char('t'))).unwrap();
+        app.handle_key(key(KeyCode::Char('x'))).unwrap();
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("DATE"));
+        assert!(text.contains("Due: x▏"));
+        assert!(text.contains("Invalid date format"));
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+
+        // Search
+        app.handle_key(key(KeyCode::Char('/'))).unwrap();
+        app.handle_key(key(KeyCode::Char('A'))).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("SEARCH"));
+        assert!(text.contains("/A▏"));
     }
 }

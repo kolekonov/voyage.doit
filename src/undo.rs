@@ -77,12 +77,9 @@ impl UndoStack {
         self.actions.pop_back()
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.actions.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.actions.is_empty()
     }
 }
 

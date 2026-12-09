@@ -1,4 +1,5 @@
 mod app;
+mod date;
 mod db;
 mod input;
 mod models;

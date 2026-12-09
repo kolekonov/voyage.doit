@@ -420,12 +420,7 @@ fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
 
-fn swap_positions_in_table(
-    conn: &Connection,
-    table: &str,
-    id_a: &str,
-    id_b: &str,
-) -> Result<()> {
+fn swap_positions_in_table(conn: &Connection, table: &str, id_a: &str, id_b: &str) -> Result<()> {
     let select_sql = format!("SELECT position FROM {table} WHERE id = ?1");
     let update_sql = format!("UPDATE {table} SET position = ?1, updated_at = ?2 WHERE id = ?3");
 

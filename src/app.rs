@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::{Local, NaiveDate};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::date::parse_due_input;
 use crate::db::Database;
 use crate::input::{normalize_ru_char, TextBuffer};
 use crate::models::{FilterMode, FocusPane, Mode, NewTask, SortMode, Task, Workspace};
@@ -41,6 +42,14 @@ pub struct InlineEditState {
     pub buffer: TextBuffer,
 }
 
+#[derive(Debug, Clone)]
+pub struct DateEditState {
+    pub task_id: String,
+    pub prev_due_date: Option<String>,
+    pub prev_due_time: Option<String>,
+    pub buffer: TextBuffer,
+}
+
 pub struct App {
     pub db: Database,
     pub workspaces: Vec<Workspace>,
@@ -60,6 +69,9 @@ pub struct App {
     pub today: NaiveDate,
     pub pending_g: bool,
     pub inline_edit: Option<InlineEditState>,
+    pub date_edit: Option<DateEditState>,
+    pub search_buffer: TextBuffer,
+    pub prev_search_query: String,
     pub undo_stack: UndoStack,
 }
 
@@ -88,6 +100,9 @@ impl App {
             today,
             pending_g: false,
             inline_edit: None,
+            date_edit: None,
+            search_buffer: TextBuffer::default(),
+            prev_search_query: String::new(),
             undo_stack: UndoStack::default(),
         };
         app.reload()?;
@@ -160,7 +175,8 @@ impl App {
             }
             Mode::Normal => self.handle_normal_key(key),
             Mode::InlineInput => self.handle_inline_key(key),
-            _ => Ok(()),
+            Mode::DateInput => self.handle_date_key(key),
+            Mode::Search => self.handle_search_key(key),
         }
     }
 
@@ -207,6 +223,21 @@ impl App {
             KeyCode::Char('u') => self.undo_last()?,
             KeyCode::Char('J') => self.move_item_down()?,
             KeyCode::Char('K') => self.move_item_up()?,
+            KeyCode::Char('t') => self.start_date_input(),
+            KeyCode::Char('.') => {
+                self.show_completed = !self.show_completed;
+                self.rebuild_visible_tasks();
+            }
+            KeyCode::Char('f') => {
+                self.filter = self.filter.next();
+                self.rebuild_visible_tasks();
+            }
+            KeyCode::Char('s') => {
+                self.sort = self.sort.next();
+                self.rebuild_visible_tasks();
+            }
+            KeyCode::Char('/') => self.start_search(),
+            KeyCode::Esc => self.reset_search_or_filter(),
             _ => {}
         }
         Ok(())
@@ -228,6 +259,112 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn start_date_input(&mut self) {
+        if self.focus != FocusPane::Tasks {
+            return;
+        }
+        let Some(item) = self.current_task().cloned() else {
+            return;
+        };
+        let prefill = match (&item.task.due_date, &item.task.due_time) {
+            (Some(d), Some(t)) => format!("{d} {t}"),
+            (Some(d), None) => d.clone(),
+            _ => String::new(),
+        };
+        self.date_edit = Some(DateEditState {
+            task_id: item.task.id,
+            prev_due_date: item.task.due_date,
+            prev_due_time: item.task.due_time,
+            buffer: TextBuffer::new(prefill),
+        });
+        self.mode = Mode::DateInput;
+    }
+
+    fn handle_date_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Esc => {
+                self.date_edit = None;
+                self.status_message = None;
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Enter => {
+                let Some(edit) = self.date_edit.as_ref() else {
+                    self.mode = Mode::Normal;
+                    return Ok(());
+                };
+                match parse_due_input(
+                    edit.buffer.text(),
+                    edit.prev_due_date.as_deref(),
+                    self.today,
+                ) {
+                    Ok((due_date, due_time)) => {
+                        let edit = self.date_edit.take().unwrap();
+                        self.db.set_task_due(
+                            &edit.task_id,
+                            due_date.as_deref(),
+                            due_time.as_deref(),
+                        )?;
+                        self.undo_stack.push(UndoAction::SetDue {
+                            task_id: edit.task_id.clone(),
+                            prev_due_date: edit.prev_due_date,
+                            prev_due_time: edit.prev_due_time,
+                        });
+                        self.status_message = None;
+                        self.mode = Mode::Normal;
+                        self.reload()?;
+                        self.select_task_by_id(&edit.task_id);
+                    }
+                    Err(_) => {
+                        self.status_message = Some("Invalid date format".to_string());
+                    }
+                }
+            }
+            _ => {
+                self.status_message = None;
+                if let Some(edit) = &mut self.date_edit {
+                    edit.buffer.handle_key(key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn start_search(&mut self) {
+        self.prev_search_query = self.search_query.clone();
+        self.search_buffer = TextBuffer::new(self.search_query.clone());
+        self.mode = Mode::Search;
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Esc => {
+                self.search_query = std::mem::take(&mut self.prev_search_query);
+                self.mode = Mode::Normal;
+                self.rebuild_visible_tasks();
+            }
+            KeyCode::Enter => {
+                self.mode = Mode::Normal;
+            }
+            _ => {
+                if self.search_buffer.handle_key(key) {
+                    self.search_query = self.search_buffer.text().to_string();
+                    self.rebuild_visible_tasks();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_search_or_filter(&mut self) {
+        if !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.rebuild_visible_tasks();
+        } else if self.filter != FilterMode::All {
+            self.filter = FilterMode::All;
+            self.rebuild_visible_tasks();
+        }
     }
 
     fn move_down(&mut self) -> Result<()> {
@@ -360,7 +497,11 @@ impl App {
     }
 
     fn select_task_by_id(&mut self, id: &str) {
-        if let Some(idx) = self.visible_tasks.iter().position(|item| item.task.id == id) {
+        if let Some(idx) = self
+            .visible_tasks
+            .iter()
+            .position(|item| item.task.id == id)
+        {
             self.selected_task_idx = idx;
         }
     }
@@ -632,8 +773,9 @@ impl App {
                     return Ok(());
                 };
                 self.db.soft_delete_workspace(&ws.id)?;
-                self.undo_stack
-                    .push(UndoAction::DeleteWorkspace { workspace_id: ws.id });
+                self.undo_stack.push(UndoAction::DeleteWorkspace {
+                    workspace_id: ws.id,
+                });
                 self.status_message = Some("Deleted (u to undo)".to_string());
                 self.reload()?;
             }
@@ -642,8 +784,9 @@ impl App {
                     return Ok(());
                 };
                 self.db.soft_delete_task_subtree(&item.task.id)?;
-                self.undo_stack
-                    .push(UndoAction::DeleteTask { task_id: item.task.id });
+                self.undo_stack.push(UndoAction::DeleteTask {
+                    task_id: item.task.id,
+                });
                 self.status_message = Some("Deleted (u to undo)".to_string());
                 self.reload()?;
             }
@@ -951,5 +1094,116 @@ mod tests {
         // Undo toggle complete
         app.handle_key(key(KeyCode::Char('u'))).unwrap();
         assert!(!app.visible_tasks[0].task.is_completed);
+    }
+
+    #[test]
+    fn date_input_prefills_parses_undo_and_reports_invalid_format() {
+        let db = Database::open_in_memory().unwrap();
+        let ws = &db.list_workspaces().unwrap()[0];
+        db.create_task(&NewTask {
+            workspace_id: ws.id.clone(),
+            parent_id: None,
+            title: "Plan trip".into(),
+            position: 0,
+        })
+        .unwrap();
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let mut app = App::new_with_today(db, today).unwrap();
+
+        // Invalid date sets status message and stays in DateInput
+        app.handle_key(key(KeyCode::Char('t'))).unwrap();
+        assert_eq!(app.mode, Mode::DateInput);
+        type_text(&mut app, "bad");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::DateInput);
+        assert_eq!(app.status_message.as_deref(), Some("Invalid date format"));
+
+        // Clear and set valid date "+3d"
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Backspace)).unwrap();
+        }
+        type_text(&mut app, "+3d");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.visible_tasks[0].task.due_date.as_deref(),
+            Some("2026-12-12")
+        );
+
+        // Re-open t: prefilled with "2026-12-12", clear to remove due date, then undo
+        app.handle_key(key(KeyCode::Char('t'))).unwrap();
+        assert_eq!(app.date_edit.as_ref().unwrap().buffer.text(), "2026-12-12");
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        app.handle_key(key(KeyCode::Char('u'))).unwrap();
+        assert_eq!(app.visible_tasks[0].task.due_date, None);
+    }
+
+    #[test]
+    fn filter_sort_toggle_completed_and_search_with_esc_reset() {
+        let db = Database::open_in_memory().unwrap();
+        let ws = &db.list_workspaces().unwrap()[0];
+        let t1 = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "Купить молоко".into(),
+                position: 0,
+            })
+            .unwrap();
+        db.set_task_due(&t1.id, Some("2026-12-09"), None).unwrap();
+        db.set_task_completed(&t1.id, true).unwrap();
+
+        let t2 = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "Write report".into(),
+                position: 1,
+            })
+            .unwrap();
+        db.set_task_due(&t2.id, Some("2026-12-15"), None).unwrap();
+        db.set_task_priority(&t2.id, Priority::High).unwrap();
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let mut app = App::new_with_today(db, today).unwrap();
+        assert_eq!(app.visible_tasks.len(), 2);
+
+        // RU 'ю' toggles completed visibility
+        app.handle_key(key(KeyCode::Char('ю'))).unwrap();
+        assert!(!app.show_completed);
+        assert_eq!(app.visible_tasks.len(), 1);
+        app.handle_key(key(KeyCode::Char('.'))).unwrap();
+        assert!(app.show_completed);
+        assert_eq!(app.visible_tasks.len(), 2);
+
+        // Filter cycles All -> TodayAndOverdue -> Scheduled
+        app.handle_key(key(KeyCode::Char('f'))).unwrap();
+        assert_eq!(app.filter, FilterMode::TodayAndOverdue);
+        assert_eq!(app.visible_tasks.len(), 1);
+        assert_eq!(app.visible_tasks[0].task.title, "Купить молоко");
+
+        // Search '/' filters case-insensitively (RU and EN), Esc clears search then filter
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.filter, FilterMode::All);
+
+        app.handle_key(key(KeyCode::Char('/'))).unwrap();
+        assert_eq!(app.mode, Mode::Search);
+        type_text(&mut app, "МОЛОКО");
+        assert_eq!(app.visible_tasks.len(), 1);
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+
+        // First Esc clears search, second Esc (after setting filter) resets filter
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.visible_tasks.len(), 2);
+
+        // Sort cycles Manual -> DueDate -> Priority
+        app.handle_key(key(KeyCode::Char('s'))).unwrap();
+        assert_eq!(app.sort, SortMode::DueDate);
+        app.handle_key(key(KeyCode::Char('s'))).unwrap();
+        assert_eq!(app.sort, SortMode::Priority);
+        assert_eq!(app.visible_tasks[0].task.title, "Write report");
     }
 }
