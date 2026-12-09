@@ -11,12 +11,13 @@ MVP (`docs/plans/2026-12-09-tasktui-mvp.md`) реализован полност
 - TUI на `ratatui` + `crossterm` с `TerminalGuard` и panic-hook — `src/tui.rs`, `src/ui.rs`, `src/app.rs`
 - Markdown-описание задач (`tasks.notes`), модальное окно просмотра/редактирования по `Enter`, многострочный `MultiLineBuffer` и индикатор `≡` в списке задач (ветка `feat/task-description`) — `src/markdown.rs`, `src/input.rs`, `src/ui.rs`, `src/app.rs`
 - Двусторонняя синхронизация с Google Calendar (`gcal.json`, OAuth2 Desktop flow, CLI `voyage-doit gcal ...`, фоновый поллинг раз в 60 сек, хоткей `S` в TUI) в ветке `feat/gcal-sync` — `src/gcal/*`, `src/db.rs`, `src/app.rs`, `src/ui.rs`, `src/main.rs`
+- Поддержка повторяющихся событий Google Calendar (горизонт `timeMax` +365 дней, один ближайший экземпляр на `recurringEventId`, подтягивание следующего экземпляра после `done` через `list_instances`, индикатор `↻` в UI и `voyage-doit gcal resync`) в ветке `feat/gcal-recurring`
 
 ## Проверки (после последнего изменения кода)
 
 - `cargo fmt --check` — пройдено
-- `cargo clippy --offline --all-targets` — пройдено без предупреждений
-- `cargo test --offline` — 52/52 тестов пройдены
+- `cargo clippy --offline --all-targets -- -D warnings` — пройдено без предупреждений
+- `cargo test --offline` — 60/60 тестов пройдены
 - `cargo build --release --offline` — пройдено
 
 ## Окружение и незавершённое

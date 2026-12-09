@@ -6,6 +6,8 @@ use crate::gcal::client::{CalendarApi, GCalDateTime, GCalEvent, ListEventsError}
 use crate::gcal::config::GcalConfig;
 use crate::models::Task;
 
+const GCAL_SYNC_HORIZON_DAYS: i64 = 365;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SyncStats {
     pub pushed: usize,
@@ -87,6 +89,7 @@ pub fn task_to_gcal_event(task: &Task) -> Result<GCalEvent> {
         updated: None,
         start: Some(start),
         end: Some(end),
+        recurring_event_id: None,
     })
 }
 
@@ -157,8 +160,11 @@ pub fn sync_once(
 
     // 1. Push local deletions and cleared due dates.
     for task in db.list_tasks_pending_gcal_delete()? {
-        if let Some(event_id) = task.gcal_event_id.as_deref() {
-            api.delete_event(&calendar_id, event_id)?;
+        // Never delete recurring events from Google Calendar when deleting/clearing locally.
+        if task.gcal_recurring_event_id.is_none() {
+            if let Some(event_id) = task.gcal_event_id.as_deref() {
+                api.delete_event(&calendar_id, event_id)?;
+            }
         }
         if task.deleted_at.is_some() {
             db.hard_delete_task(&task.id)?;
@@ -185,17 +191,18 @@ pub fn sync_once(
         stats.pushed += 1;
     }
 
-    // 3. Pull remote events (using syncToken when available, or today's start on initial sync).
-    let today_start = today_start_rfc3339();
+    // 3. Pull remote events (using syncToken when available, or bounded window on initial sync).
+    let (today_start, horizon_end) = sync_window_rfc3339();
     let list_res = match api.list_events(
         &calendar_id,
         config.sync_token.as_deref(),
         Some(&today_start),
+        Some(&horizon_end),
     ) {
         Ok(res) => res,
         Err(ListEventsError::SyncTokenExpired) => {
             config.sync_token = None;
-            api.list_events(&calendar_id, None, Some(&today_start))
+            api.list_events(&calendar_id, None, Some(&today_start), Some(&horizon_end))
                 .map_err(|e| anyhow::anyhow!("{e}"))?
         }
         Err(ListEventsError::Other(err)) => return Err(err),
@@ -228,6 +235,9 @@ pub fn sync_once(
         let now = Utc::now().to_rfc3339();
 
         if let Some(existing) = db.find_task_by_gcal_event_id(event_id)? {
+            if existing.is_completed {
+                continue;
+            }
             if is_remote_newer(&ev_updated, &existing.updated_at)
                 && fields_differ(&existing, &fields)
             {
@@ -238,6 +248,44 @@ pub fn sync_once(
                     fields.due_date.as_deref(),
                     fields.due_time.as_deref(),
                     fields.duration_minutes,
+                    event.recurring_event_id.as_deref(),
+                    &ev_updated,
+                    &now,
+                )?;
+                stats.pulled += 1;
+            }
+        } else if let Some(recurring_id) = event.recurring_event_id.as_deref() {
+            if let Some(active) = db.find_active_task_by_gcal_recurring_id(recurring_id)? {
+                if is_earlier_schedule(
+                    fields.due_date.as_deref(),
+                    fields.due_time.as_deref(),
+                    active.due_date.as_deref(),
+                    active.due_time.as_deref(),
+                ) {
+                    db.switch_task_gcal_event(
+                        &active.id,
+                        event_id,
+                        &fields.title,
+                        fields.notes.as_deref(),
+                        fields.due_date.as_deref(),
+                        fields.due_time.as_deref(),
+                        fields.duration_minutes,
+                        Some(recurring_id),
+                        &ev_updated,
+                        &now,
+                    )?;
+                    stats.pulled += 1;
+                }
+            } else {
+                db.create_task_from_gcal(
+                    &target_ws_id,
+                    &fields.title,
+                    fields.notes.as_deref(),
+                    fields.due_date.as_deref(),
+                    fields.due_time.as_deref(),
+                    fields.duration_minutes,
+                    event_id,
+                    Some(recurring_id),
                     &ev_updated,
                     &now,
                 )?;
@@ -252,12 +300,23 @@ pub fn sync_once(
                 fields.due_time.as_deref(),
                 fields.duration_minutes,
                 event_id,
+                None,
                 &ev_updated,
                 &now,
             )?;
             stats.pulled += 1;
         }
     }
+
+    // 4. For completed recurring tasks without an active instance, fetch the next upcoming one.
+    stats.pulled += pull_next_recurring_instances(
+        db,
+        api,
+        &calendar_id,
+        &target_ws_id,
+        &today_start,
+        &horizon_end,
+    )?;
 
     if let Some(next_token) = list_res.next_sync_token {
         config.sync_token = Some(next_token);
@@ -280,16 +339,104 @@ fn resolve_target_workspace_id(db: &Database, config: &GcalConfig) -> Result<Str
         .context("no active workspace found")
 }
 
-fn today_start_rfc3339() -> String {
-    let ndt = Local::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .expect("valid midnight");
-    Local
-        .from_local_datetime(&ndt)
+fn sync_window_rfc3339() -> (String, String) {
+    let today = Local::now().date_naive();
+    let start_ndt = today.and_hms_opt(0, 0, 0).expect("valid midnight");
+    let end_ndt = (today + Duration::days(GCAL_SYNC_HORIZON_DAYS))
+        .and_hms_opt(23, 59, 59)
+        .expect("valid end of day");
+    let start = Local
+        .from_local_datetime(&start_ndt)
         .earliest()
         .map(|dt| dt.to_rfc3339())
-        .unwrap_or_else(|| Utc::now().to_rfc3339())
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    let end = Local
+        .from_local_datetime(&end_ndt)
+        .earliest()
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(|| (Utc::now() + Duration::days(GCAL_SYNC_HORIZON_DAYS)).to_rfc3339());
+    (start, end)
+}
+
+fn is_earlier_schedule(
+    new_date: Option<&str>,
+    new_time: Option<&str>,
+    cur_date: Option<&str>,
+    cur_time: Option<&str>,
+) -> bool {
+    match (new_date, cur_date) {
+        (Some(nd), Some(cd)) => {
+            (nd, new_time.unwrap_or("00:00")) < (cd, cur_time.unwrap_or("00:00"))
+        }
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+fn pull_next_recurring_instances(
+    db: &Database,
+    api: &dyn CalendarApi,
+    calendar_id: &str,
+    workspace_id: &str,
+    today_start: &str,
+    horizon_end: &str,
+) -> Result<usize> {
+    let mut pulled = 0;
+    for recurring_id in db.list_completed_recurring_ids_without_active()? {
+        let instances = api.list_instances(
+            calendar_id,
+            &recurring_id,
+            Some(today_start),
+            Some(horizon_end),
+        )?;
+        let mut best: Option<(GCalEvent, PulledTaskFields)> = None;
+        for ev in instances.items {
+            if ev.status.as_deref() == Some("cancelled") || ev.start.is_none() {
+                continue;
+            }
+            let Some(ev_id) = ev.id.as_deref() else {
+                continue;
+            };
+            if db.find_task_by_gcal_event_id(ev_id)?.is_some() {
+                continue;
+            }
+            let fields = gcal_event_to_task_fields(&ev)?;
+            let is_better = match &best {
+                None => true,
+                Some((_, cur_fields)) => is_earlier_schedule(
+                    fields.due_date.as_deref(),
+                    fields.due_time.as_deref(),
+                    cur_fields.due_date.as_deref(),
+                    cur_fields.due_time.as_deref(),
+                ),
+            };
+            if is_better {
+                best = Some((ev, fields));
+            }
+        }
+        if let Some((ev, fields)) = best {
+            let ev_id = ev.id.as_deref().expect("checked above");
+            let ev_updated = ev
+                .updated
+                .clone()
+                .unwrap_or_else(|| Utc::now().to_rfc3339());
+            let now = Utc::now().to_rfc3339();
+            db.create_task_from_gcal(
+                workspace_id,
+                &fields.title,
+                fields.notes.as_deref(),
+                fields.due_date.as_deref(),
+                fields.due_time.as_deref(),
+                fields.duration_minutes,
+                ev_id,
+                Some(&recurring_id),
+                &ev_updated,
+                &now,
+            )?;
+            pulled += 1;
+        }
+    }
+    Ok(pulled)
 }
 
 fn is_remote_newer(remote_updated: &str, local_updated: &str) -> bool {
@@ -318,11 +465,15 @@ mod tests {
     use crate::gcal::client::ListEventsResult;
     use crate::models::NewTask;
 
+    type ListCallArgs = (Option<String>, Option<String>, Option<String>);
+
     struct MockCalendarApi {
         inserted: RefCell<Vec<GCalEvent>>,
         patched: RefCell<Vec<(String, GCalEvent)>>,
         deleted: RefCell<Vec<String>>,
+        list_calls: RefCell<Vec<ListCallArgs>>,
         list_responses: RefCell<Vec<std::result::Result<ListEventsResult, ListEventsError>>>,
+        instances_responses: RefCell<Vec<ListEventsResult>>,
         next_id: RefCell<usize>,
     }
 
@@ -332,7 +483,9 @@ mod tests {
                 inserted: RefCell::new(Vec::new()),
                 patched: RefCell::new(Vec::new()),
                 deleted: RefCell::new(Vec::new()),
+                list_calls: RefCell::new(Vec::new()),
                 list_responses: RefCell::new(Vec::new()),
+                instances_responses: RefCell::new(Vec::new()),
                 next_id: RefCell::new(1),
             }
         }
@@ -340,15 +493,25 @@ mod tests {
         fn push_list_response(&self, res: std::result::Result<ListEventsResult, ListEventsError>) {
             self.list_responses.borrow_mut().push(res);
         }
+
+        fn push_instances_response(&self, res: ListEventsResult) {
+            self.instances_responses.borrow_mut().push(res);
+        }
     }
 
     impl CalendarApi for MockCalendarApi {
         fn list_events(
             &self,
             _calendar_id: &str,
-            _sync_token: Option<&str>,
-            _time_min: Option<&str>,
+            sync_token: Option<&str>,
+            time_min: Option<&str>,
+            time_max: Option<&str>,
         ) -> std::result::Result<ListEventsResult, ListEventsError> {
+            self.list_calls.borrow_mut().push((
+                sync_token.map(ToString::to_string),
+                time_min.map(ToString::to_string),
+                time_max.map(ToString::to_string),
+            ));
             let mut list = self.list_responses.borrow_mut();
             if list.is_empty() {
                 Ok(ListEventsResult {
@@ -357,6 +520,21 @@ mod tests {
                 })
             } else {
                 list.remove(0)
+            }
+        }
+
+        fn list_instances(
+            &self,
+            _calendar_id: &str,
+            _recurring_event_id: &str,
+            _time_min: Option<&str>,
+            _time_max: Option<&str>,
+        ) -> Result<ListEventsResult> {
+            let mut list = self.instances_responses.borrow_mut();
+            if list.is_empty() {
+                Ok(ListEventsResult::default())
+            } else {
+                Ok(list.remove(0))
             }
         }
 
@@ -523,6 +701,7 @@ mod tests {
                     date: Some("2026-12-16".into()),
                     ..Default::default()
                 }),
+                recurring_event_id: None,
             }],
             next_sync_token: Some("sync-2".into()),
         }));
@@ -552,6 +731,7 @@ mod tests {
                 None,
                 60,
                 "remote-cancel",
+                None,
                 "2026-12-09T10:00:00Z",
                 "2026-12-09T10:00:00Z",
             )
@@ -587,6 +767,7 @@ mod tests {
             None,
             60,
             "ev-conflict",
+            None,
             "2026-12-09T15:00:00Z",
             "2026-12-09T15:00:00Z",
         )
@@ -661,5 +842,165 @@ mod tests {
         };
         sync_once(&db, &api, &mut cfg).unwrap();
         assert_eq!(cfg.sync_token.as_deref(), Some("fresh-token"));
+    }
+
+    fn make_recurring_event(id: &str, master_id: &str, date: &str) -> GCalEvent {
+        GCalEvent {
+            id: Some(id.to_string()),
+            status: Some("confirmed".to_string()),
+            summary: Some("С днем рождения!".to_string()),
+            updated: Some("2026-12-09T12:00:00Z".to_string()),
+            start: Some(GCalDateTime {
+                date: Some(date.to_string()),
+                ..Default::default()
+            }),
+            end: Some(GCalDateTime {
+                date: Some(date.to_string()),
+                ..Default::default()
+            }),
+            recurring_event_id: Some(master_id.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn initial_sync_passes_time_max_horizon() {
+        let db = Database::open_in_memory().unwrap();
+        let api = MockCalendarApi::new();
+        let mut cfg = GcalConfig::default();
+
+        sync_once(&db, &api, &mut cfg).unwrap();
+
+        let calls = api.list_calls.borrow();
+        assert_eq!(calls.len(), 1);
+        let (_, tmin, tmax) = &calls[0];
+        let tmin_dt = DateTime::parse_from_rfc3339(tmin.as_deref().unwrap()).unwrap();
+        let tmax_dt = DateTime::parse_from_rfc3339(tmax.as_deref().unwrap()).unwrap();
+        let days = (tmax_dt - tmin_dt).num_days();
+        assert!(
+            (364..=366).contains(&days),
+            "expected ~365 days, got {days}"
+        );
+    }
+
+    #[test]
+    fn recurring_events_deduplicate_to_earliest_instance() {
+        let db = Database::open_in_memory().unwrap();
+        let ws = db.list_workspaces().unwrap().into_iter().next().unwrap();
+        let api = MockCalendarApi::new();
+        api.push_list_response(Ok(ListEventsResult {
+            items: vec![
+                make_recurring_event("bday_2029", "bday", "2029-09-28"),
+                make_recurring_event("bday_2027", "bday", "2027-09-28"),
+                make_recurring_event("bday_2028", "bday", "2028-09-28"),
+            ],
+            next_sync_token: Some("s1".into()),
+        }));
+
+        let mut cfg = GcalConfig::default();
+        sync_once(&db, &api, &mut cfg).unwrap();
+
+        let tasks = db.list_tasks_by_workspace(&ws.id).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].gcal_event_id.as_deref(), Some("bday_2027"));
+        assert_eq!(tasks[0].due_date.as_deref(), Some("2027-09-28"));
+        assert_eq!(tasks[0].gcal_recurring_event_id.as_deref(), Some("bday"));
+    }
+
+    #[test]
+    fn incremental_sync_ignores_later_instance_and_switches_to_earlier() {
+        let db = Database::open_in_memory().unwrap();
+        let ws = db.list_workspaces().unwrap().into_iter().next().unwrap();
+        let api = MockCalendarApi::new();
+        api.push_list_response(Ok(ListEventsResult {
+            items: vec![make_recurring_event("bday_2028", "bday", "2028-09-28")],
+            next_sync_token: Some("s1".into()),
+        }));
+        api.push_list_response(Ok(ListEventsResult {
+            items: vec![make_recurring_event("bday_2030", "bday", "2030-09-28")],
+            next_sync_token: Some("s2".into()),
+        }));
+        api.push_list_response(Ok(ListEventsResult {
+            items: vec![make_recurring_event("bday_2027", "bday", "2027-09-28")],
+            next_sync_token: Some("s3".into()),
+        }));
+
+        let mut cfg = GcalConfig::default();
+        sync_once(&db, &api, &mut cfg).unwrap();
+        sync_once(&db, &api, &mut cfg).unwrap();
+        let tasks = db.list_tasks_by_workspace(&ws.id).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].gcal_event_id.as_deref(), Some("bday_2028"));
+
+        sync_once(&db, &api, &mut cfg).unwrap();
+        let tasks = db.list_tasks_by_workspace(&ws.id).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].gcal_event_id.as_deref(), Some("bday_2027"));
+        assert_eq!(tasks[0].due_date.as_deref(), Some("2027-09-28"));
+    }
+
+    #[test]
+    fn completing_recurring_task_pulls_next_instance_without_deleting_remote() {
+        let db = Database::open_in_memory().unwrap();
+        let ws = db.list_workspaces().unwrap().into_iter().next().unwrap();
+        let api = MockCalendarApi::new();
+        api.push_list_response(Ok(ListEventsResult {
+            items: vec![make_recurring_event("bday_2027", "bday", "2027-09-28")],
+            next_sync_token: Some("s1".into()),
+        }));
+        api.push_instances_response(ListEventsResult {
+            items: vec![
+                make_recurring_event("bday_2027", "bday", "2027-09-28"),
+                make_recurring_event("bday_2028", "bday", "2028-09-28"),
+            ],
+            next_sync_token: None,
+        });
+
+        let mut cfg = GcalConfig::default();
+        sync_once(&db, &api, &mut cfg).unwrap();
+        let initial = db.list_tasks_by_workspace(&ws.id).unwrap();
+        assert_eq!(initial.len(), 1);
+
+        // Complete the 2027 instance locally
+        db.set_task_completed(&initial[0].id, true).unwrap();
+
+        let stats = sync_once(&db, &api, &mut cfg).unwrap();
+        assert_eq!(stats.pulled, 1);
+        assert!(api.deleted.borrow().is_empty());
+
+        let active = db
+            .find_active_task_by_gcal_recurring_id("bday")
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.gcal_event_id.as_deref(), Some("bday_2028"));
+        assert_eq!(active.due_date.as_deref(), Some("2028-09-28"));
+    }
+
+    #[test]
+    fn soft_deleting_recurring_task_does_not_delete_remote_event() {
+        let db = Database::open_in_memory().unwrap();
+        let ws = db.list_workspaces().unwrap().into_iter().next().unwrap();
+        let task = db
+            .create_task_from_gcal(
+                &ws.id,
+                "Birthday",
+                None,
+                Some("2027-09-28"),
+                None,
+                60,
+                "bday_2027",
+                Some("bday"),
+                "2026-12-09T10:00:00Z",
+                "2026-12-09T10:00:00Z",
+            )
+            .unwrap();
+        db.soft_delete_task_subtree(&task.id).unwrap();
+
+        let api = MockCalendarApi::new();
+        let mut cfg = GcalConfig::default();
+        let stats = sync_once(&db, &api, &mut cfg).unwrap();
+        assert_eq!(stats.deleted, 1);
+        assert!(api.deleted.borrow().is_empty());
+        assert!(db.list_tasks_pending_gcal_delete().unwrap().is_empty());
     }
 }

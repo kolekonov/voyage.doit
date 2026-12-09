@@ -243,6 +243,7 @@ mod tests {
             duration_minutes: 60,
             is_collapsed: false,
             gcal_event_id: None,
+            gcal_recurring_event_id: None,
             created_at: "2026-12-09T00:00:00Z".to_string(),
             updated_at: "2026-12-09T00:00:00Z".to_string(),
             last_synced_at: None,

@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     duration_minutes INTEGER DEFAULT 60,
     is_collapsed INTEGER NOT NULL DEFAULT 0,
     gcal_event_id TEXT,
+    gcal_recurring_event_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     last_synced_at TEXT,
@@ -45,7 +46,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_date, deleted_at);
 
 const TASK_COLUMNS: &str = "id, workspace_id, parent_id, title, notes, is_completed, priority, \
     position, due_date, due_time, duration_minutes, is_collapsed, gcal_event_id, \
-    created_at, updated_at, last_synced_at, deleted_at";
+    gcal_recurring_event_id, created_at, updated_at, last_synced_at, deleted_at";
 
 pub struct Database {
     conn: Connection,
@@ -102,6 +103,7 @@ impl Database {
         self.conn
             .execute_batch(SCHEMA_SQL)
             .context("failed to create SQLite schema")?;
+        self.ensure_tasks_columns()?;
 
         let active_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM workspaces WHERE deleted_at IS NULL",
@@ -112,6 +114,34 @@ impl Database {
         if active_count == 0 {
             self.create_workspace("Inbox", 0)?;
         }
+        Ok(())
+    }
+
+    fn ensure_tasks_columns(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(tasks)")?;
+        let mut has_recurring = false;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            if col? == "gcal_recurring_event_id" {
+                has_recurring = true;
+                break;
+            }
+        }
+        if !has_recurring {
+            self.conn
+                .execute(
+                    "ALTER TABLE tasks ADD COLUMN gcal_recurring_event_id TEXT",
+                    [],
+                )
+                .context("failed to add gcal_recurring_event_id column")?;
+        }
+        self.conn
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_tasks_gcal_recurring \
+                 ON tasks(gcal_recurring_event_id, deleted_at)",
+                [],
+            )
+            .context("failed to create idx_tasks_gcal_recurring")?;
         Ok(())
     }
 
@@ -290,6 +320,7 @@ impl Database {
             duration_minutes: 60,
             is_collapsed: false,
             gcal_event_id: None,
+            gcal_recurring_event_id: None,
             created_at: now.clone(),
             updated_at: now,
             last_synced_at: None,
@@ -465,6 +496,55 @@ impl Database {
             .map_err(Into::into)
     }
 
+    pub fn find_active_task_by_gcal_recurring_id(
+        &self,
+        recurring_id: &str,
+    ) -> Result<Option<Task>> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM tasks \
+             WHERE gcal_recurring_event_id = ?1 AND is_completed = 0 AND deleted_at IS NULL \
+             LIMIT 1"
+        );
+        self.conn
+            .query_row(&sql, params![recurring_id], row_to_task)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_completed_recurring_ids_without_active(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT t.gcal_recurring_event_id \
+             FROM tasks t \
+             WHERE t.gcal_recurring_event_id IS NOT NULL \
+               AND t.is_completed = 1 \
+               AND t.deleted_at IS NULL \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM tasks a \
+                   WHERE a.gcal_recurring_event_id = t.gcal_recurring_event_id \
+                     AND a.is_completed = 0 \
+                     AND a.deleted_at IS NULL \
+               )",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_synced_gcal_tasks(&self) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE tasks SET parent_id = NULL \
+             WHERE parent_id IN (SELECT id FROM tasks WHERE gcal_event_id IS NOT NULL)",
+            [],
+        )?;
+        let count = tx.execute("DELETE FROM tasks WHERE gcal_event_id IS NOT NULL", [])?;
+        tx.commit()?;
+        Ok(count)
+    }
+
     pub fn mark_task_gcal_synced(
         &self,
         id: &str,
@@ -507,6 +587,7 @@ impl Database {
         due_time: Option<&str>,
         duration_minutes: i64,
         gcal_event_id: &str,
+        gcal_recurring_event_id: Option<&str>,
         updated_at: &str,
         synced_at: &str,
     ) -> Result<Task> {
@@ -522,8 +603,8 @@ impl Database {
             "INSERT INTO tasks (
                 id, workspace_id, parent_id, title, notes, is_completed, priority,
                 position, due_date, due_time, duration_minutes, is_collapsed,
-                gcal_event_id, created_at, updated_at, last_synced_at, deleted_at
-             ) VALUES (?1, ?2, NULL, ?3, ?4, 0, 0, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?10, ?11, NULL)",
+                gcal_event_id, gcal_recurring_event_id, created_at, updated_at, last_synced_at, deleted_at
+             ) VALUES (?1, ?2, NULL, ?3, ?4, 0, 0, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?11, ?12, NULL)",
             params![
                 id,
                 workspace_id,
@@ -534,6 +615,7 @@ impl Database {
                 due_time,
                 duration_minutes,
                 gcal_event_id,
+                gcal_recurring_event_id,
                 updated_at,
                 synced_at,
             ],
@@ -553,19 +635,55 @@ impl Database {
         due_date: Option<&str>,
         due_time: Option<&str>,
         duration_minutes: i64,
+        gcal_recurring_event_id: Option<&str>,
         updated_at: &str,
         synced_at: &str,
     ) -> Result<()> {
         let normalized_notes = notes.filter(|s| !s.trim().is_empty());
         self.conn.execute(
             "UPDATE tasks SET title = ?1, notes = ?2, due_date = ?3, due_time = ?4, \
-             duration_minutes = ?5, updated_at = ?6, last_synced_at = ?7 WHERE id = ?8",
+             duration_minutes = ?5, gcal_recurring_event_id = ?6, updated_at = ?7, last_synced_at = ?8 WHERE id = ?9",
             params![
                 title,
                 normalized_notes,
                 due_date,
                 due_time,
                 duration_minutes,
+                gcal_recurring_event_id,
+                updated_at,
+                synced_at,
+                id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_task_gcal_event(
+        &self,
+        id: &str,
+        new_gcal_event_id: &str,
+        title: &str,
+        notes: Option<&str>,
+        due_date: Option<&str>,
+        due_time: Option<&str>,
+        duration_minutes: i64,
+        gcal_recurring_event_id: Option<&str>,
+        updated_at: &str,
+        synced_at: &str,
+    ) -> Result<()> {
+        let normalized_notes = notes.filter(|s| !s.trim().is_empty());
+        self.conn.execute(
+            "UPDATE tasks SET gcal_event_id = ?1, title = ?2, notes = ?3, due_date = ?4, due_time = ?5, \
+             duration_minutes = ?6, gcal_recurring_event_id = ?7, updated_at = ?8, last_synced_at = ?9 WHERE id = ?10",
+            params![
+                new_gcal_event_id,
+                title,
+                normalized_notes,
+                due_date,
+                due_time,
+                duration_minutes,
+                gcal_recurring_event_id,
                 updated_at,
                 synced_at,
                 id,
@@ -635,10 +753,11 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         duration_minutes: row.get::<_, Option<i64>>(10)?.unwrap_or(60),
         is_collapsed: row.get::<_, i32>(11)? != 0,
         gcal_event_id: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
-        last_synced_at: row.get(15)?,
-        deleted_at: row.get(16)?,
+        gcal_recurring_event_id: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+        last_synced_at: row.get(16)?,
+        deleted_at: row.get(17)?,
     })
 }
 
@@ -984,6 +1103,7 @@ mod tests {
                 Some("10:00"),
                 45,
                 "gcal-123",
+                None,
                 "2026-12-09T10:00:00Z",
                 "2026-12-09T10:00:01Z",
             )
@@ -1004,6 +1124,7 @@ mod tests {
             Some("2026-12-12"),
             None,
             60,
+            None,
             "2026-12-09T11:00:00Z",
             "2026-12-09T11:00:01Z",
         )
@@ -1016,5 +1137,103 @@ mod tests {
 
         db.soft_delete_and_unlink_gcal_task(&created.id).unwrap();
         assert!(db.find_task_by_gcal_event_id("gcal-123").unwrap().is_none());
+    }
+
+    #[test]
+    fn recurring_helpers_and_migration_work() {
+        // Simulate legacy DB without gcal_recurring_event_id column.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE workspaces (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, position INTEGER NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT
+            );
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, parent_id TEXT,
+                title TEXT NOT NULL, notes TEXT, is_completed INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL,
+                due_date TEXT, due_time TEXT, duration_minutes INTEGER DEFAULT 60,
+                is_collapsed INTEGER NOT NULL DEFAULT 0, gcal_event_id TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                last_synced_at TEXT, deleted_at TEXT
+            );",
+        )
+        .unwrap();
+        let db = Database { conn };
+        db.configure_and_init().unwrap();
+
+        let ws = db.list_workspaces().unwrap().into_iter().next().unwrap();
+        let local = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "Local".to_string(),
+                position: 0,
+            })
+            .unwrap();
+        let rec1 = db
+            .create_task_from_gcal(
+                &ws.id,
+                "Birthday",
+                None,
+                Some("2027-09-28"),
+                None,
+                60,
+                "master_20270928",
+                Some("master"),
+                "2026-12-09T10:00:00Z",
+                "2026-12-09T10:00:01Z",
+            )
+            .unwrap();
+        assert_eq!(rec1.gcal_recurring_event_id.as_deref(), Some("master"));
+        assert_eq!(
+            db.find_active_task_by_gcal_recurring_id("master")
+                .unwrap()
+                .map(|t| t.id),
+            Some(rec1.id.clone())
+        );
+
+        // Completing rec1 removes it from active recurring and queues it for next-instance lookup.
+        db.set_task_completed(&rec1.id, true).unwrap();
+        assert!(db
+            .find_active_task_by_gcal_recurring_id("master")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.list_completed_recurring_ids_without_active().unwrap(),
+            vec!["master".to_string()]
+        );
+
+        // Creating next active instance removes the series from needing-next list.
+        let rec2 = db
+            .create_task_from_gcal(
+                &ws.id,
+                "Birthday",
+                None,
+                Some("2028-09-28"),
+                None,
+                60,
+                "master_20280928",
+                Some("master"),
+                "2026-12-09T10:00:00Z",
+                "2026-12-09T10:00:01Z",
+            )
+            .unwrap();
+        assert!(db
+            .list_completed_recurring_ids_without_active()
+            .unwrap()
+            .is_empty());
+
+        // clear_synced_gcal_tasks deletes only gcal-linked tasks and keeps local ones.
+        let cleared = db.clear_synced_gcal_tasks().unwrap();
+        assert_eq!(cleared, 2);
+        assert!(db
+            .find_active_task_by_gcal_recurring_id("master")
+            .unwrap()
+            .is_none());
+        let remaining = db.list_tasks_by_workspace(&ws.id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, local.id);
+        let _ = rec2;
     }
 }

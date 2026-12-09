@@ -259,6 +259,8 @@ fn render_task_row(
 
     let has_notes = task.notes.as_deref().is_some_and(|s| !s.trim().is_empty());
     let notes_badge = if has_notes { " ≡" } else { "" };
+    let is_recurring = task.gcal_recurring_event_id.is_some();
+    let recurring_badge = if is_recurring { " ↻" } else { "" };
 
     let left_len = 1
         + indent.chars().count()
@@ -267,7 +269,8 @@ fn render_task_row(
         + priority.chars().count()
         + breadcrumb.chars().count()
         + title.chars().count()
-        + notes_badge.chars().count();
+        + notes_badge.chars().count()
+        + recurring_badge.chars().count();
     let due_len = if due_str.is_empty() {
         0
     } else {
@@ -303,6 +306,12 @@ fn render_task_row(
     spans.push(Span::styled(title.to_string(), title_style));
     if has_notes {
         spans.push(Span::styled(notes_badge, Style::default().fg(Color::Cyan)));
+    }
+    if is_recurring {
+        spans.push(Span::styled(
+            recurring_badge,
+            Style::default().fg(Color::Magenta),
+        ));
     }
 
     if !due_str.is_empty() {
@@ -833,5 +842,34 @@ mod tests {
         let md_view = buffer_text(&terminal);
         assert!(md_view.contains("Заголовок"));
         assert!(md_view.contains("☐ шаг"));
+    }
+
+    #[test]
+    fn recurring_task_shows_indicator() {
+        let db = Database::open_in_memory().unwrap();
+        let mut app = App::new(db).unwrap();
+        let ws_id = app.current_workspace().unwrap().id.clone();
+        app.db
+            .create_task_from_gcal(
+                &ws_id,
+                "День рождения",
+                None,
+                Some("2027-09-28"),
+                None,
+                60,
+                "bday_2027",
+                Some("bday"),
+                "2026-12-09T10:00:00Z",
+                "2026-12-09T10:00:00Z",
+            )
+            .unwrap();
+        app.reload().unwrap();
+
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("День рождения"));
+        assert!(text.contains('↻'));
     }
 }

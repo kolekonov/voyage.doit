@@ -71,6 +71,7 @@ pub struct Task {
     pub duration_minutes: i64,
     pub is_collapsed: bool,
     pub gcal_event_id: Option<String>,
+    pub gcal_recurring_event_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub last_synced_at: Option<String>,

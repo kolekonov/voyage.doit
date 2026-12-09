@@ -30,6 +30,7 @@ pub enum GcalSubcommand {
     },
     Status,
     Sync,
+    Resync,
     Enable,
     Disable,
     Logout,
@@ -60,6 +61,7 @@ fn parse_gcal_args(args: &[String]) -> Result<GcalSubcommand> {
         "setup" | "login" => parse_setup_args(&args[1..]),
         "status" => Ok(GcalSubcommand::Status),
         "sync" => Ok(GcalSubcommand::Sync),
+        "resync" => Ok(GcalSubcommand::Resync),
         "enable" => Ok(GcalSubcommand::Enable),
         "disable" => Ok(GcalSubcommand::Disable),
         "logout" => Ok(GcalSubcommand::Logout),
@@ -120,6 +122,7 @@ pub fn print_gcal_help() {
          voyage-doit gcal setup [--credentials <path>] [--calendar <id>] [--workspace <name>]\n  \
          voyage-doit gcal status    Статус синхронизации\n  \
          voyage-doit gcal sync      Одноразовая синхронизация\n  \
+         voyage-doit gcal resync    Очистить GCal-задачи и пересинхронизировать\n  \
          voyage-doit gcal enable    Включить фоновую синхронизацию\n  \
          voyage-doit gcal disable   Приостановить фоновую синхронизацию\n  \
          voyage-doit gcal logout    Удалить сохранённые токены"
@@ -143,6 +146,7 @@ pub fn execute_gcal_command(cmd: GcalSubcommand) -> Result<()> {
         GcalSubcommand::Disable => cmd_set_enabled(&cfg_path, false),
         GcalSubcommand::Logout => cmd_logout(&cfg_path),
         GcalSubcommand::Sync => cmd_sync(&cfg_path),
+        GcalSubcommand::Resync => cmd_resync(&cfg_path),
     }
 }
 
@@ -280,6 +284,23 @@ fn cmd_sync(cfg_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn cmd_resync(cfg_path: &std::path::Path) -> Result<()> {
+    let mut cfg = GcalConfig::load_optional(cfg_path)?
+        .context("Google Calendar не настроен. Сначала выполните gcal setup")?;
+    let token = ensure_valid_access_token(&mut cfg, cfg_path)?;
+    let db = Database::open(&Database::default_db_path()?)?;
+    let cleared = db.clear_synced_gcal_tasks()?;
+    cfg.sync_token = None;
+    let api = HttpCalendarClient::new(token);
+    let stats = sync_once(&db, &api, &mut cfg)?;
+    cfg.save(cfg_path)?;
+    println!(
+        "Пересинхронизация завершена: очищено {}, получено {}, удалено {}.",
+        cleared, stats.pulled, stats.deleted
+    );
+    Ok(())
+}
+
 fn prompt_line(label: &str) -> Result<String> {
     print!("{label}");
     io::stdout().flush()?;
@@ -306,6 +327,10 @@ mod tests {
         assert_eq!(
             parse_args(["voyage-doit", "gcal", "status"]).unwrap(),
             CliCommand::Gcal(GcalSubcommand::Status)
+        );
+        assert_eq!(
+            parse_args(["voyage-doit", "gcal", "resync"]).unwrap(),
+            CliCommand::Gcal(GcalSubcommand::Resync)
         );
         assert_eq!(
             parse_args(["voyage-doit", "gcal", "login"]).unwrap(),

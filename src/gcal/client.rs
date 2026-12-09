@@ -31,6 +31,8 @@ pub struct GCalEvent {
     pub start: Option<GCalDateTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<GCalDateTime>,
+    #[serde(rename = "recurringEventId", skip_serializing_if = "Option::is_none")]
+    pub recurring_event_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -69,7 +71,16 @@ pub trait CalendarApi {
         calendar_id: &str,
         sync_token: Option<&str>,
         time_min: Option<&str>,
+        time_max: Option<&str>,
     ) -> std::result::Result<ListEventsResult, ListEventsError>;
+
+    fn list_instances(
+        &self,
+        calendar_id: &str,
+        recurring_event_id: &str,
+        time_min: Option<&str>,
+        time_max: Option<&str>,
+    ) -> Result<ListEventsResult>;
 
     fn insert_event(&self, calendar_id: &str, event: &GCalEvent) -> Result<GCalEvent>;
 
@@ -118,6 +129,7 @@ impl CalendarApi for HttpCalendarClient {
         calendar_id: &str,
         sync_token: Option<&str>,
         time_min: Option<&str>,
+        time_max: Option<&str>,
     ) -> std::result::Result<ListEventsResult, ListEventsError> {
         let cal = encode_path_segment(calendar_id);
         let url = format!("{}/calendars/{cal}/events", self.base_url);
@@ -131,8 +143,13 @@ impl CalendarApi for HttpCalendarClient {
 
             if let Some(st) = sync_token {
                 req = req.query("syncToken", st);
-            } else if let Some(tm) = time_min {
-                req = req.query("timeMin", tm);
+            } else {
+                if let Some(tm) = time_min {
+                    req = req.query("timeMin", tm);
+                }
+                if let Some(tmax) = time_max {
+                    req = req.query("timeMax", tmax);
+                }
             }
 
             if let Some(pt) = page_token.as_deref() {
@@ -163,6 +180,40 @@ impl CalendarApi for HttpCalendarClient {
                 });
             }
         }
+    }
+
+    fn list_instances(
+        &self,
+        calendar_id: &str,
+        recurring_event_id: &str,
+        time_min: Option<&str>,
+        time_max: Option<&str>,
+    ) -> Result<ListEventsResult> {
+        let cal = encode_path_segment(calendar_id);
+        let ev = encode_path_segment(recurring_event_id);
+        let url = format!("{}/calendars/{cal}/events/{ev}/instances", self.base_url);
+
+        let mut req = ureq::get(&url)
+            .set("Authorization", &self.auth_header())
+            .query("maxResults", "10");
+
+        if let Some(tm) = time_min {
+            req = req.query("timeMin", tm);
+        }
+        if let Some(tmax) = time_max {
+            req = req.query("timeMax", tmax);
+        }
+
+        let resp = req
+            .call()
+            .map_err(|e| anyhow::anyhow!("Google Calendar list_instances failed: {e}"))?;
+        let parsed: GCalEventListResponse = resp
+            .into_json()
+            .context("failed to decode Google Calendar instances list")?;
+        Ok(ListEventsResult {
+            items: parsed.items,
+            next_sync_token: parsed.next_sync_token,
+        })
     }
 
     fn insert_event(&self, calendar_id: &str, event: &GCalEvent) -> Result<GCalEvent> {
@@ -222,4 +273,24 @@ fn encode_path_segment(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_recurring_event_id() {
+        let json = r#"{
+            "id": "master_20270928",
+            "status": "confirmed",
+            "summary": "Birthday",
+            "recurringEventId": "master",
+            "start": { "date": "2027-09-28" },
+            "end": { "date": "2027-09-29" }
+        }"#;
+        let ev: GCalEvent = serde_json::from_str(json).unwrap();
+        assert_eq!(ev.id.as_deref(), Some("master_20270928"));
+        assert_eq!(ev.recurring_event_id.as_deref(), Some("master"));
+    }
 }
