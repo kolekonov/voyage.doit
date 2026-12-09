@@ -328,6 +328,17 @@ impl Database {
         Ok(())
     }
 
+    /// Updates a task's markdown description, normalizing whitespace-only text to `None`.
+    pub fn set_task_notes(&self, id: &str, notes: Option<&str>) -> Result<()> {
+        let now = now_rfc3339();
+        let normalized = notes.filter(|s| !s.trim().is_empty());
+        self.conn.execute(
+            "UPDATE tasks SET notes = ?1, updated_at = ?2 WHERE id = ?3",
+            params![normalized, now, id],
+        )?;
+        Ok(())
+    }
+
     pub fn set_task_collapsed(&self, id: &str, is_collapsed: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE tasks SET is_collapsed = ?1 WHERE id = ?2",
@@ -712,5 +723,40 @@ mod tests {
         reset_ts();
         db.soft_delete_task_subtree(&task.id).unwrap();
         assert_ne!(get_ts(), old_ts);
+    }
+
+    #[test]
+    fn set_task_notes_stores_updates_and_clears_whitespace() {
+        let db = Database::open_in_memory().unwrap();
+        db.init_schema_and_seed().unwrap();
+        let ws = db.list_workspaces().unwrap().into_iter().next().unwrap();
+        let task = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "With notes".into(),
+                position: 0,
+            })
+            .unwrap();
+        assert_eq!(task.notes, None);
+
+        db.set_task_notes(&task.id, Some("# Заголовок\n- пункт"))
+            .unwrap();
+        let loaded = db
+            .list_tasks_by_workspace(&ws.id)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == task.id)
+            .unwrap();
+        assert_eq!(loaded.notes.as_deref(), Some("# Заголовок\n- пункт"));
+
+        db.set_task_notes(&task.id, Some("   \n\t  ")).unwrap();
+        let cleared = db
+            .list_tasks_by_workspace(&ws.id)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == task.id)
+            .unwrap();
+        assert_eq!(cleared.notes, None);
     }
 }

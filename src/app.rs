@@ -882,6 +882,14 @@ impl App {
                 self.reload()?;
                 self.select_task_by_id(&task_id);
             }
+            UndoAction::UpdateTaskNotes {
+                task_id,
+                prev_notes,
+            } => {
+                self.db.set_task_notes(&task_id, prev_notes.as_deref())?;
+                self.reload()?;
+                self.select_task_by_id(&task_id);
+            }
         }
         Ok(())
     }

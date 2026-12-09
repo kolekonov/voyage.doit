@@ -41,6 +41,10 @@ pub enum UndoAction {
         prev_due_date: Option<String>,
         prev_due_time: Option<String>,
     },
+    UpdateTaskNotes {
+        task_id: String,
+        prev_notes: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
