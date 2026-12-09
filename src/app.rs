@@ -1,9 +1,12 @@
+use std::sync::mpsc::Sender;
+
 use anyhow::Result;
 use chrono::{Local, NaiveDate};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::date::parse_due_input;
 use crate::db::Database;
+use crate::gcal::worker::{SyncCommand, SyncEvent};
 use crate::input::{normalize_ru_char, MultiLineBuffer, TextBuffer};
 use crate::models::{FilterMode, FocusPane, Mode, NewTask, SortMode, Task, Workspace};
 use crate::tree::{build_visible_tasks, FlatTaskItem};
@@ -59,6 +62,28 @@ pub struct DescriptionModalState {
     pub editor: MultiLineBuffer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GcalStatus {
+    #[default]
+    Disabled,
+    Idle,
+    Syncing,
+    Ok,
+    Error,
+}
+
+impl GcalStatus {
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Disabled => None,
+            Self::Idle => Some("GCal:idle"),
+            Self::Syncing => Some("GCal:sync"),
+            Self::Ok => Some("GCal:ok"),
+            Self::Error => Some("GCal:err"),
+        }
+    }
+}
+
 pub struct App {
     pub db: Database,
     pub workspaces: Vec<Workspace>,
@@ -84,6 +109,8 @@ pub struct App {
     pub search_buffer: TextBuffer,
     pub prev_search_query: String,
     pub undo_stack: UndoStack,
+    pub gcal_status: GcalStatus,
+    sync_tx: Option<Sender<SyncCommand>>,
 }
 
 impl App {
@@ -117,9 +144,64 @@ impl App {
             search_buffer: TextBuffer::default(),
             prev_search_query: String::new(),
             undo_stack: UndoStack::default(),
+            gcal_status: GcalStatus::Disabled,
+            sync_tx: None,
         };
         app.reload()?;
         Ok(app)
+    }
+
+    pub fn attach_sync_sender(&mut self, tx: Sender<SyncCommand>) {
+        self.sync_tx = Some(tx);
+        self.gcal_status = GcalStatus::Idle;
+    }
+
+    pub fn trigger_gcal_sync(&mut self) {
+        if let Some(tx) = &self.sync_tx {
+            if tx.send(SyncCommand::SyncNow).is_ok() {
+                self.gcal_status = GcalStatus::Syncing;
+            }
+        }
+    }
+
+    pub fn handle_sync_event(&mut self, event: SyncEvent) -> Result<()> {
+        match event {
+            SyncEvent::Started => {
+                self.gcal_status = GcalStatus::Syncing;
+            }
+            SyncEvent::Completed(stats) => {
+                self.gcal_status = GcalStatus::Ok;
+                if stats.has_changes()
+                    && !matches!(
+                        self.mode,
+                        Mode::InlineInput | Mode::DateInput | Mode::DescriptionEdit
+                    )
+                {
+                    self.reload_preserving_selection()?;
+                }
+            }
+            SyncEvent::Error(err) => {
+                self.gcal_status = GcalStatus::Error;
+                self.status_message = Some(format!("GCal: {err}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reload_preserving_selection(&mut self) -> Result<()> {
+        let selected_ws_id = self.current_workspace().map(|w| w.id.clone());
+        let selected_task_id = self.current_task().map(|t| t.task.id.clone());
+        self.reload()?;
+        if let Some(ws_id) = selected_ws_id {
+            if let Some(idx) = self.workspaces.iter().position(|w| w.id == ws_id) {
+                self.selected_workspace_idx = idx;
+                self.reload()?;
+            }
+        }
+        if let Some(task_id) = selected_task_id {
+            self.select_task_by_id(&task_id);
+        }
+        Ok(())
     }
 
     pub fn reload(&mut self) -> Result<()> {
@@ -260,6 +342,7 @@ impl App {
                 self.sort = self.sort.next();
                 self.rebuild_visible_tasks();
             }
+            KeyCode::Char('S') => self.trigger_gcal_sync(),
             KeyCode::Char('/') => self.start_search(),
             KeyCode::Enter => self.handle_enter(),
             KeyCode::Esc => self.reset_search_or_filter(),
@@ -379,6 +462,7 @@ impl App {
             });
             self.reload()?;
             self.select_task_by_id(&modal.task_id);
+            self.trigger_gcal_sync();
         }
 
         self.mode = Mode::Normal;
@@ -457,6 +541,7 @@ impl App {
                         self.mode = Mode::Normal;
                         self.reload()?;
                         self.select_task_by_id(&edit.task_id);
+                        self.trigger_gcal_sync();
                     }
                     Err(_) => {
                         self.status_message = Some("Invalid date format".to_string());
@@ -1425,5 +1510,70 @@ mod tests {
         // Undo reverts notes back to None
         app.handle_key(key(KeyCode::Char('u'))).unwrap();
         assert_eq!(app.visible_tasks[0].task.notes, None);
+    }
+
+    #[test]
+    fn reload_preserves_selection_and_shows_pulled_task() {
+        let db = Database::open_in_memory().unwrap();
+        let ws = db.list_workspaces().unwrap().into_iter().next().unwrap();
+        let first = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "First".into(),
+                position: 0,
+            })
+            .unwrap();
+        let second = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "Second".into(),
+                position: 1,
+            })
+            .unwrap();
+
+        let mut app = App::new(db).unwrap();
+        app.select_task_by_id(&second.id);
+        assert_eq!(app.current_task().unwrap().task.id, second.id);
+
+        app.db
+            .create_task_from_gcal(
+                &ws.id,
+                "Pulled from GCal",
+                None,
+                Some("2026-12-10"),
+                None,
+                60,
+                "ev-pulled",
+                "2026-12-09T12:00:00Z",
+                "2026-12-09T12:00:00Z",
+            )
+            .unwrap();
+
+        app.handle_sync_event(SyncEvent::Completed(crate::gcal::sync::SyncStats {
+            pushed: 0,
+            pulled: 1,
+            deleted: 0,
+        }))
+        .unwrap();
+
+        assert_eq!(app.gcal_status, GcalStatus::Ok);
+        assert_eq!(app.visible_tasks.len(), 3);
+        assert_eq!(app.current_task().unwrap().task.id, second.id);
+        assert_ne!(first.id, second.id);
+    }
+
+    #[test]
+    fn manual_sync_hotkey_sends_command() {
+        let db = Database::open_in_memory().unwrap();
+        let mut app = App::new(db).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.attach_sync_sender(tx);
+        assert_eq!(app.gcal_status, GcalStatus::Idle);
+
+        app.handle_key(key(KeyCode::Char('S'))).unwrap();
+        assert_eq!(app.gcal_status, GcalStatus::Syncing);
+        assert_eq!(rx.try_recv().unwrap(), SyncCommand::SyncNow);
     }
 }

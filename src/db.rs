@@ -89,7 +89,9 @@ impl Database {
 
     fn configure_and_init(&self) -> Result<()> {
         self.conn
-            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
+            .execute_batch(
+                "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+            )
             .context("failed to set SQLite pragmas")?;
         self.init_schema_and_seed()?;
         self.purge_orphaned_soft_deletes()?;
@@ -433,6 +435,160 @@ impl Database {
     pub fn swap_task_positions(&self, id_a: &str, id_b: &str) -> Result<()> {
         swap_positions_in_table(&self.conn, "tasks", id_a, id_b)
     }
+
+    pub fn list_tasks_pending_gcal_delete(&self) -> Result<Vec<Task>> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM tasks \
+             WHERE gcal_event_id IS NOT NULL AND (deleted_at IS NOT NULL OR due_date IS NULL)"
+        );
+        self.query_tasks(&sql)
+    }
+
+    pub fn list_tasks_pending_gcal_push(&self) -> Result<Vec<Task>> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM tasks \
+             WHERE deleted_at IS NULL AND due_date IS NOT NULL \
+             AND (last_synced_at IS NULL OR updated_at > last_synced_at) \
+             ORDER BY created_at ASC"
+        );
+        self.query_tasks(&sql)
+    }
+
+    pub fn find_task_by_gcal_event_id(&self, event_id: &str) -> Result<Option<Task>> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM tasks \
+             WHERE gcal_event_id = ?1 AND deleted_at IS NULL LIMIT 1"
+        );
+        self.conn
+            .query_row(&sql, params![event_id], row_to_task)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn mark_task_gcal_synced(
+        &self,
+        id: &str,
+        gcal_event_id: &str,
+        synced_at: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET gcal_event_id = ?1, last_synced_at = ?2 WHERE id = ?3",
+            params![gcal_event_id, synced_at, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_task_gcal_link(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET gcal_event_id = NULL, last_synced_at = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn hard_delete_task(&self, id: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE tasks SET parent_id = NULL WHERE parent_id = ?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_task_from_gcal(
+        &self,
+        workspace_id: &str,
+        title: &str,
+        notes: Option<&str>,
+        due_date: Option<&str>,
+        due_time: Option<&str>,
+        duration_minutes: i64,
+        gcal_event_id: &str,
+        updated_at: &str,
+        synced_at: &str,
+    ) -> Result<Task> {
+        let id = Uuid::new_v4().to_string();
+        let next_pos: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM tasks \
+             WHERE workspace_id = ?1 AND parent_id IS NULL AND deleted_at IS NULL",
+            params![workspace_id],
+            |r| r.get(0),
+        )?;
+        let normalized_notes = notes.filter(|s| !s.trim().is_empty());
+        self.conn.execute(
+            "INSERT INTO tasks (
+                id, workspace_id, parent_id, title, notes, is_completed, priority,
+                position, due_date, due_time, duration_minutes, is_collapsed,
+                gcal_event_id, created_at, updated_at, last_synced_at, deleted_at
+             ) VALUES (?1, ?2, NULL, ?3, ?4, 0, 0, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?10, ?11, NULL)",
+            params![
+                id,
+                workspace_id,
+                title,
+                normalized_notes,
+                next_pos,
+                due_date,
+                due_time,
+                duration_minutes,
+                gcal_event_id,
+                updated_at,
+                synced_at,
+            ],
+        )?;
+        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1");
+        self.conn
+            .query_row(&sql, params![id], row_to_task)
+            .map_err(Into::into)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_task_from_gcal(
+        &self,
+        id: &str,
+        title: &str,
+        notes: Option<&str>,
+        due_date: Option<&str>,
+        due_time: Option<&str>,
+        duration_minutes: i64,
+        updated_at: &str,
+        synced_at: &str,
+    ) -> Result<()> {
+        let normalized_notes = notes.filter(|s| !s.trim().is_empty());
+        self.conn.execute(
+            "UPDATE tasks SET title = ?1, notes = ?2, due_date = ?3, due_time = ?4, \
+             duration_minutes = ?5, updated_at = ?6, last_synced_at = ?7 WHERE id = ?8",
+            params![
+                title,
+                normalized_notes,
+                due_date,
+                due_time,
+                duration_minutes,
+                updated_at,
+                synced_at,
+                id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn soft_delete_and_unlink_gcal_task(&self, id: &str) -> Result<()> {
+        self.soft_delete_task_subtree(id)?;
+        self.clear_task_gcal_link(id)?;
+        Ok(())
+    }
+
+    fn query_tasks(&self, sql: &str) -> Result<Vec<Task>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], row_to_task)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 fn now_rfc3339() -> String {
@@ -766,5 +922,99 @@ mod tests {
             .find(|t| t.id == task.id)
             .unwrap();
         assert_eq!(cleared.notes, None);
+    }
+
+    #[test]
+    fn pending_gcal_push_and_delete_queries() {
+        let db = Database::open_in_memory().unwrap();
+        let ws = db.list_workspaces().unwrap().into_iter().next().unwrap();
+
+        let no_date = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "No date".into(),
+                position: 0,
+            })
+            .unwrap();
+
+        let with_date = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "With date".into(),
+                position: 1,
+            })
+            .unwrap();
+        db.set_task_due(&with_date.id, Some("2026-12-10"), None)
+            .unwrap();
+
+        let push = db.list_tasks_pending_gcal_push().unwrap();
+        assert_eq!(push.len(), 1);
+        assert_eq!(push[0].id, with_date.id);
+
+        // Mark synced with timestamp in the future relative to updated_at
+        db.mark_task_gcal_synced(&with_date.id, "ev-1", "2099-01-01T00:00:00Z")
+            .unwrap();
+        assert!(db.list_tasks_pending_gcal_push().unwrap().is_empty());
+
+        // Clear due date -> appears in pending delete
+        db.set_task_due(&with_date.id, None, None).unwrap();
+        let del = db.list_tasks_pending_gcal_delete().unwrap();
+        assert_eq!(del.len(), 1);
+        assert_eq!(del[0].id, with_date.id);
+
+        // Clear link removes from pending delete
+        db.clear_task_gcal_link(&with_date.id).unwrap();
+        assert!(db.list_tasks_pending_gcal_delete().unwrap().is_empty());
+        assert_eq!(no_date.due_date, None);
+    }
+
+    #[test]
+    fn create_and_update_task_from_gcal() {
+        let db = Database::open_in_memory().unwrap();
+        let ws = db.list_workspaces().unwrap().into_iter().next().unwrap();
+
+        let created = db
+            .create_task_from_gcal(
+                &ws.id,
+                "Meeting",
+                Some("Agenda"),
+                Some("2026-12-11"),
+                Some("10:00"),
+                45,
+                "gcal-123",
+                "2026-12-09T10:00:00Z",
+                "2026-12-09T10:00:01Z",
+            )
+            .unwrap();
+        assert_eq!(created.gcal_event_id.as_deref(), Some("gcal-123"));
+        assert_eq!(created.duration_minutes, 45);
+
+        let found = db
+            .find_task_by_gcal_event_id("gcal-123")
+            .unwrap()
+            .expect("should find task");
+        assert_eq!(found.id, created.id);
+
+        db.update_task_from_gcal(
+            &created.id,
+            "Meeting Updated",
+            None,
+            Some("2026-12-12"),
+            None,
+            60,
+            "2026-12-09T11:00:00Z",
+            "2026-12-09T11:00:01Z",
+        )
+        .unwrap();
+        let updated = db.find_task_by_gcal_event_id("gcal-123").unwrap().unwrap();
+        assert_eq!(updated.title, "Meeting Updated");
+        assert_eq!(updated.notes, None);
+        assert_eq!(updated.due_date.as_deref(), Some("2026-12-12"));
+        assert_eq!(updated.due_time, None);
+
+        db.soft_delete_and_unlink_gcal_task(&created.id).unwrap();
+        assert!(db.find_task_by_gcal_event_id("gcal-123").unwrap().is_none());
     }
 }

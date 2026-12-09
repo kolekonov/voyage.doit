@@ -406,7 +406,12 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         .current_workspace()
         .map(|ws| workspace_completion_counts(&app.workspace_tasks, &ws.id))
         .unwrap_or((0, 0));
-    let right_text = format!(" {done}/{total} done  ? help ");
+    let gcal_badge = app
+        .gcal_status
+        .label()
+        .map(|l| format!(" {l} "))
+        .unwrap_or_default();
+    let right_text = format!("{gcal_badge} {done}/{total} done  ? help ");
 
     let used = pill_text.chars().count() + center_len + right_text.chars().count();
     let pad = (area.width as usize).saturating_sub(used);
@@ -446,6 +451,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         Line::from(" J / K               Move item down / up"),
         Line::from(" t / p               Due date / Cycle priority"),
         Line::from(" . / f / s           Toggle done / Filter / Sort"),
+        Line::from(" S                   Sync Google Calendar now"),
         Line::from(" / / ? / Esc         Search / Help / Reset"),
         Line::from(" q / Ctrl+c          Quit"),
     ];
