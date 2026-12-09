@@ -324,24 +324,47 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         Mode::Help => (" HELP ", Color::Cyan),
     };
 
-    let center_text = match app.mode {
+    let (center_spans, center_len): (Vec<Span>, usize) = match app.mode {
         Mode::DateInput => {
-            let buf_text = app
+            let (raw_text, cursor_text) = app
                 .date_edit
                 .as_ref()
-                .map(|e| e.buffer.render_with_cursor('▏'))
+                .map(|e| (e.buffer.text(), e.buffer.render_with_cursor('▏')))
                 .unwrap_or_default();
-            if let Some(msg) = &app.status_message {
-                format!(" Due: {buf_text}  ({msg}) ")
-            } else {
-                format!(" Due: {buf_text} ")
+            let prefix = format!(" Due: {cursor_text}");
+            let mut spans = vec![Span::styled(
+                prefix.clone(),
+                Style::default().fg(Color::Gray),
+            )];
+            let mut len = prefix.chars().count();
+
+            if raw_text.is_empty() {
+                let placeholder = "tod, tom, +3d, 15, YYYY-MM-DD HH:MM, - clear";
+                len += placeholder.chars().count();
+                spans.push(Span::styled(
+                    placeholder,
+                    Style::default().fg(Color::DarkGray),
+                ));
             }
+            if let Some(msg) = &app.status_message {
+                let err = format!("  ({msg})");
+                len += err.chars().count();
+                spans.push(Span::styled(err, Style::default().fg(Color::Red)));
+            }
+            spans.push(Span::raw(" "));
+            len += 1;
+            (spans, len)
         }
         Mode::Search => {
-            format!(" /{} ", app.search_buffer.render_with_cursor('▏'))
+            let text = format!(" /{} ", app.search_buffer.render_with_cursor('▏'));
+            let len = text.chars().count();
+            (
+                vec![Span::styled(text, Style::default().fg(Color::Gray))],
+                len,
+            )
         }
         _ => {
-            if let Some(msg) = &app.status_message {
+            let text = if let Some(msg) = &app.status_message {
                 format!(" {msg} ")
             } else if let Some(ws) = app.current_workspace() {
                 if let Some(task_item) = app.current_task() {
@@ -358,7 +381,12 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 }
             } else {
                 String::new()
-            }
+            };
+            let len = text.chars().count();
+            (
+                vec![Span::styled(text, Style::default().fg(Color::Gray))],
+                len,
+            )
         }
     };
 
@@ -368,21 +396,24 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         .unwrap_or((0, 0));
     let right_text = format!(" {done}/{total} done  ? help ");
 
-    let used = pill_text.chars().count() + center_text.chars().count() + right_text.chars().count();
+    let used = pill_text.chars().count() + center_len + right_text.chars().count();
     let pad = (area.width as usize).saturating_sub(used);
 
-    let line = Line::from(vec![
-        Span::styled(
-            pill_text,
-            Style::default()
-                .fg(Color::Black)
-                .bg(pill_bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(center_text, Style::default().fg(Color::Gray)),
-        Span::raw(" ".repeat(pad)),
-        Span::styled(right_text, Style::default().fg(Color::DarkGray)),
-    ]);
+    let mut line_spans = vec![Span::styled(
+        pill_text,
+        Style::default()
+            .fg(Color::Black)
+            .bg(pill_bg)
+            .add_modifier(Modifier::BOLD),
+    )];
+    line_spans.extend(center_spans);
+    line_spans.push(Span::raw(" ".repeat(pad)));
+    line_spans.push(Span::styled(
+        right_text,
+        Style::default().fg(Color::DarkGray),
+    ));
+
+    let line = Line::from(line_spans);
 
     frame.render_widget(Paragraph::new(line), area);
 }
@@ -398,7 +429,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         Line::from(" Tab                 Switch pane"),
         Line::from(" Space               Toggle completed"),
         Line::from(" a / A               Add sibling / nested subtask"),
-        Line::from(" r / d / u           Rename / Delete / Undo"),
+        Line::from(" r / dd / u          Rename / Delete / Undo"),
         Line::from(" J / K               Move item down / up"),
         Line::from(" t / p               Due date / Cycle priority"),
         Line::from(" . / f / s           Toggle done / Filter / Sort"),
@@ -596,8 +627,13 @@ mod tests {
         assert!(text.contains("B▏"));
         app.handle_key(key(KeyCode::Esc)).unwrap();
 
-        // DateInput with invalid message
+        // DateInput shows placeholder when empty, and error on invalid input
         app.handle_key(key(KeyCode::Char('t'))).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("DATE"));
+        assert!(text.contains("Due: ▏tod, tom, +3d"));
+
         app.handle_key(key(KeyCode::Char('x'))).unwrap();
         app.handle_key(key(KeyCode::Enter)).unwrap();
         terminal.draw(|f| render(f, &app)).unwrap();

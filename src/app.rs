@@ -68,6 +68,7 @@ pub struct App {
     pub should_quit: bool,
     pub today: NaiveDate,
     pub pending_g: bool,
+    pub pending_d: bool,
     pub inline_edit: Option<InlineEditState>,
     pub date_edit: Option<DateEditState>,
     pub search_buffer: TextBuffer,
@@ -99,6 +100,7 @@ impl App {
             should_quit: false,
             today,
             pending_g: false,
+            pending_d: false,
             inline_edit: None,
             date_edit: None,
             search_buffer: TextBuffer::default(),
@@ -197,9 +199,19 @@ impl App {
             }
         }
 
+        if self.pending_d {
+            self.pending_d = false;
+            if normalized == KeyCode::Char('d') {
+                return self.delete_selected();
+            }
+        }
+
         match normalized {
             KeyCode::Char('g') => {
                 self.pending_g = true;
+            }
+            KeyCode::Char('d') => {
+                self.pending_d = true;
             }
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.mode = Mode::Help,
@@ -219,7 +231,6 @@ impl App {
             KeyCode::Char('a') => self.start_add_inline()?,
             KeyCode::Char('A') => self.start_add_child_inline()?,
             KeyCode::Char('r') => self.start_rename_inline(),
-            KeyCode::Char('d') => self.delete_selected()?,
             KeyCode::Char('u') => self.undo_last()?,
             KeyCode::Char('J') => self.move_item_down()?,
             KeyCode::Char('K') => self.move_item_up()?,
@@ -1054,8 +1065,9 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
         let mut app = App::new_with_today(db, today).unwrap();
 
-        // Last workspace cannot be deleted
+        // Last workspace cannot be deleted (requires dd)
         app.handle_key(key(KeyCode::Tab)).unwrap();
+        app.handle_key(key(KeyCode::Char('d'))).unwrap();
         app.handle_key(key(KeyCode::Char('d'))).unwrap();
         assert_eq!(app.workspaces.len(), 1);
         assert_eq!(
@@ -1063,7 +1075,7 @@ mod tests {
             Some("Cannot delete last workspace")
         );
 
-        // Back to Tasks: toggle complete, cycle priority, swap down, delete, then undo all
+        // Back to Tasks: toggle complete, cycle priority, swap down, single d does not delete, dd deletes
         app.handle_key(key(KeyCode::Tab)).unwrap();
         app.handle_key(key(KeyCode::Char(' '))).unwrap();
         assert!(app.visible_tasks[0].task.is_completed);
@@ -1074,6 +1086,15 @@ mod tests {
         app.handle_key(key(KeyCode::Char('J'))).unwrap();
         assert_eq!(app.visible_tasks[1].task.title, "Task A");
 
+        // Single d sets pending_d without deleting; j cancels pending_d
+        app.handle_key(key(KeyCode::Char('d'))).unwrap();
+        assert!(app.pending_d);
+        assert_eq!(app.visible_tasks.len(), 2);
+        app.handle_key(key(KeyCode::Char('k'))).unwrap();
+        assert!(!app.pending_d);
+        app.handle_key(key(KeyCode::Char('j'))).unwrap();
+
+        app.handle_key(key(KeyCode::Char('d'))).unwrap();
         app.handle_key(key(KeyCode::Char('d'))).unwrap();
         assert_eq!(app.visible_tasks.len(), 1);
         assert_eq!(app.status_message.as_deref(), Some("Deleted (u to undo)"));
@@ -1110,6 +1131,18 @@ mod tests {
 
         let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
         let mut app = App::new_with_today(db, today).unwrap();
+
+        // Empty Enter on t immediately sets today's date
+        app.handle_key(key(KeyCode::Char('t'))).unwrap();
+        assert_eq!(app.mode, Mode::DateInput);
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.visible_tasks[0].task.due_date.as_deref(),
+            Some("2026-12-09")
+        );
+        app.handle_key(key(KeyCode::Char('u'))).unwrap();
+        assert_eq!(app.visible_tasks[0].task.due_date, None);
 
         // Invalid date sets status message and stays in DateInput
         app.handle_key(key(KeyCode::Char('t'))).unwrap();

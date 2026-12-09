@@ -1,5 +1,5 @@
 use anyhow::{bail, Result};
-use chrono::{Duration, NaiveDate, NaiveTime};
+use chrono::{Datelike, Duration, NaiveDate, NaiveTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DueStatus {
@@ -29,10 +29,13 @@ pub fn parse_due_input(
 ) -> Result<(Option<String>, Option<String>)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok((None, None));
+        return Ok((Some(today.format("%Y-%m-%d").to_string()), None));
     }
 
     let lower = trimmed.to_lowercase();
+    if lower == "-" || lower == "clear" || lower == "none" {
+        return Ok((None, None));
+    }
     if lower == "tod" || lower == "today" {
         return Ok((Some(today.format("%Y-%m-%d").to_string()), None));
     }
@@ -54,6 +57,14 @@ pub fn parse_due_input(
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     match parts.as_slice() {
         [single] => {
+            if single.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(day) = single.parse::<u32>() {
+                    if let Some(date) = NaiveDate::from_ymd_opt(today.year(), today.month(), day) {
+                        return Ok((Some(date.format("%Y-%m-%d").to_string()), None));
+                    }
+                }
+                bail!("Invalid date format");
+            }
             if let Ok(date) = NaiveDate::parse_from_str(single, "%Y-%m-%d") {
                 return Ok((Some(date.format("%Y-%m-%d").to_string()), None));
             }
@@ -95,8 +106,27 @@ mod tests {
     fn parse_due_input_supports_all_formats() {
         let today = d(2026, 12, 9);
 
-        assert_eq!(parse_due_input("", None, today).unwrap(), (None, None));
-        assert_eq!(parse_due_input("   ", None, today).unwrap(), (None, None));
+        assert_eq!(
+            parse_due_input("", None, today).unwrap(),
+            (Some("2026-12-09".into()), None)
+        );
+        assert_eq!(
+            parse_due_input("   ", None, today).unwrap(),
+            (Some("2026-12-09".into()), None)
+        );
+        assert_eq!(parse_due_input("-", None, today).unwrap(), (None, None));
+        assert_eq!(parse_due_input("clear", None, today).unwrap(), (None, None));
+
+        assert_eq!(
+            parse_due_input("7", None, today).unwrap(),
+            (Some("2026-12-07".into()), None)
+        );
+        assert_eq!(
+            parse_due_input("12", None, today).unwrap(),
+            (Some("2026-12-12".into()), None)
+        );
+        assert!(parse_due_input("0", None, today).is_err());
+        assert!(parse_due_input("32", None, today).is_err());
 
         assert_eq!(
             parse_due_input("tod", None, today).unwrap(),
