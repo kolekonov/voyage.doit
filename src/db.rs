@@ -76,7 +76,15 @@ impl Database {
 
     pub fn default_db_path() -> Result<PathBuf> {
         let base = dirs::data_dir().context("could not resolve platform data directory")?;
-        Ok(base.join("tasktui").join("tasks.db"))
+        let new_path = base.join("voyage.doit").join("tasks.db");
+        let legacy_path = base.join("tasktui").join("tasks.db");
+        if !new_path.exists() && legacy_path.exists() {
+            if let Some(parent) = new_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(&legacy_path, &new_path)?;
+        }
+        Ok(new_path)
     }
 
     fn configure_and_init(&self) -> Result<()> {
