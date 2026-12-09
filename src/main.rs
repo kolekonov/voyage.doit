@@ -2,6 +2,7 @@ mod app;
 mod date;
 mod db;
 mod input;
+mod markdown;
 mod models;
 mod tree;
 mod tui;
