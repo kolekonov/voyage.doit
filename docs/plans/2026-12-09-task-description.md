@@ -2,8 +2,9 @@
 
 ## Прогресс
 
-- Выполнено: (нет)
-- Следующий: Этап 1 — БД (`set_task_notes`), Undo (`UpdateTaskNotes`) и `MultiLineBuffer`
+- Выполнено:
+  - Этап 1 — БД (`set_task_notes`), Undo (`UpdateTaskNotes`) и `MultiLineBuffer` (`80f9bba`)
+- Следующий: Этап 2 — Markdown-парсер и рендерер в `ratatui::text::Line`
 - Нерешённые проблемы: нет
 
 ---
