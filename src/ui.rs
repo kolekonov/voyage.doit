@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
-use crate::app::App;
+use crate::app::{App, InlineTarget};
 use crate::models::{FocusPane, Mode, Priority};
 use crate::tree::{
     selected_task_breadcrumb, workspace_active_count, workspace_completion_counts, FlatTaskItem,
@@ -48,13 +48,23 @@ fn render_workspaces(frame: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::default().fg(border_color));
 
     let inner_width = area.width.saturating_sub(2) as usize;
-    let items: Vec<ListItem> = app
+    let inline_edit = app.inline_edit.as_ref().filter(|_| app.mode == Mode::InlineInput);
+
+    let mut items: Vec<ListItem> = app
         .workspaces
         .iter()
         .map(|ws| {
             let count = workspace_active_count(&app.all_active_tasks, &ws.id);
             let count_str = count.to_string();
-            let left = format!(" {}", ws.name);
+            let display_name = match inline_edit.map(|e| (&e.target, &e.buffer)) {
+                Some((InlineTarget::RenameWorkspace { workspace_id, .. }, buf))
+                    if workspace_id == &ws.id =>
+                {
+                    buf.render_with_cursor('▏')
+                }
+                _ => ws.name.clone(),
+            };
+            let left = format!(" {display_name}");
             let pad = inner_width.saturating_sub(left.chars().count() + count_str.len() + 1);
             let line = Line::from(vec![
                 Span::raw(left),
@@ -65,10 +75,22 @@ fn render_workspaces(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let mut state = ListState::default();
-    if !app.workspaces.is_empty() {
-        state.select(Some(app.selected_workspace_idx));
+    let mut selected_idx = if app.workspaces.is_empty() {
+        None
+    } else {
+        Some(app.selected_workspace_idx)
+    };
+
+    if let Some(edit) = inline_edit {
+        if matches!(edit.target, InlineTarget::CreateWorkspace) {
+            let line = Line::from(Span::raw(format!(" {}", edit.buffer.render_with_cursor('▏'))));
+            items.push(ListItem::new(line));
+            selected_idx = Some(items.len() - 1);
+        }
     }
+
+    let mut state = ListState::default();
+    state.select(selected_idx);
 
     let list = List::new(items).block(block).highlight_style(
         Style::default()
@@ -103,16 +125,56 @@ fn render_tasks(frame: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::default().fg(border_color));
 
     let inner_width = area.width.saturating_sub(2) as usize;
-    let items: Vec<ListItem> = app
+    let inline_edit = app.inline_edit.as_ref().filter(|_| app.mode == Mode::InlineInput);
+
+    let mut items: Vec<ListItem> = app
         .visible_tasks
         .iter()
-        .map(|item| render_task_row(item, inner_width, app.today))
+        .map(|item| {
+            let title_override = match inline_edit.map(|e| (&e.target, &e.buffer)) {
+                Some((InlineTarget::RenameTask { task_id, .. }, buf))
+                    if task_id == &item.task.id =>
+                {
+                    Some(buf.render_with_cursor('▏'))
+                }
+                _ => None,
+            };
+            render_task_row(item, inner_width, app.today, title_override.as_deref())
+        })
         .collect();
 
-    let mut state = ListState::default();
-    if !app.visible_tasks.is_empty() {
-        state.select(Some(app.selected_task_idx));
+    let mut selected_idx = if app.visible_tasks.is_empty() {
+        None
+    } else {
+        Some(app.selected_task_idx)
+    };
+
+    if let Some(edit) = inline_edit {
+        match &edit.target {
+            InlineTarget::CreateSiblingTask {
+                depth,
+                after_visible_idx,
+                ..
+            } => {
+                let insert_idx = after_visible_idx.map(|i| i + 1).unwrap_or(0).min(items.len());
+                items.insert(insert_idx, render_inline_new_task_row(*depth, &edit.buffer.render_with_cursor('▏')));
+                selected_idx = Some(insert_idx);
+            }
+            InlineTarget::CreateChildTask {
+                depth,
+                after_visible_idx,
+                ..
+            } => {
+                let insert_idx = (after_visible_idx + 1).min(items.len());
+                items.insert(insert_idx, render_inline_new_task_row(*depth, &edit.buffer.render_with_cursor('▏')));
+                selected_idx = Some(insert_idx);
+            }
+            _ => {}
+        }
     }
+
+    let mut state = ListState::default();
+    state.select(selected_idx);
 
     let list = List::new(items).block(block).highlight_style(
         Style::default()
@@ -123,8 +185,19 @@ fn render_tasks(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn render_task_row(item: &FlatTaskItem, inner_width: usize, today: NaiveDate) -> ListItem<'static> {
+fn render_inline_new_task_row(depth: usize, text_with_cursor: &str) -> ListItem<'static> {
+    let indent = "  ".repeat(depth);
+    ListItem::new(Line::from(format!(" {indent}  [ ] {text_with_cursor}")))
+}
+
+fn render_task_row(
+    item: &FlatTaskItem,
+    inner_width: usize,
+    today: NaiveDate,
+    title_override: Option<&str>,
+) -> ListItem<'static> {
     let task = &item.task;
+    let title = title_override.unwrap_or(&task.title);
     let indent = "  ".repeat(item.depth);
     let arrow = if item.has_children {
         if task.is_collapsed {
@@ -154,7 +227,7 @@ fn render_task_row(item: &FlatTaskItem, inner_width: usize, today: NaiveDate) ->
         + checkbox.chars().count()
         + priority.chars().count()
         + breadcrumb.chars().count()
-        + task.title.chars().count();
+        + title.chars().count();
     let due_len = if due_str.is_empty() {
         0
     } else {
@@ -187,7 +260,7 @@ fn render_task_row(item: &FlatTaskItem, inner_width: usize, today: NaiveDate) ->
             Style::default().fg(Color::DarkGray),
         ));
     }
-    spans.push(Span::styled(task.title.clone(), title_style));
+    spans.push(Span::styled(title.to_string(), title_style));
 
     if !due_str.is_empty() {
         spans.push(Span::raw(" ".repeat(pad)));

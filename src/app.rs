@@ -3,8 +3,43 @@ use chrono::{Local, NaiveDate};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::db::Database;
-use crate::models::{FilterMode, FocusPane, Mode, SortMode, Task, Workspace};
+use crate::input::{normalize_ru_char, TextBuffer};
+use crate::models::{FilterMode, FocusPane, Mode, NewTask, SortMode, Task, Workspace};
 use crate::tree::{build_visible_tasks, FlatTaskItem};
+use crate::undo::{UndoAction, UndoStack};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineTarget {
+    CreateWorkspace,
+    RenameWorkspace {
+        workspace_id: String,
+        prev_name: String,
+    },
+    CreateSiblingTask {
+        workspace_id: String,
+        parent_id: Option<String>,
+        insert_position: i64,
+        depth: usize,
+        after_visible_idx: Option<usize>,
+    },
+    CreateChildTask {
+        workspace_id: String,
+        parent_id: String,
+        insert_position: i64,
+        depth: usize,
+        after_visible_idx: usize,
+    },
+    RenameTask {
+        task_id: String,
+        prev_title: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct InlineEditState {
+    pub target: InlineTarget,
+    pub buffer: TextBuffer,
+}
 
 pub struct App {
     pub db: Database,
@@ -23,6 +58,9 @@ pub struct App {
     pub status_message: Option<String>,
     pub should_quit: bool,
     pub today: NaiveDate,
+    pub pending_g: bool,
+    pub inline_edit: Option<InlineEditState>,
+    pub undo_stack: UndoStack,
 }
 
 impl App {
@@ -48,6 +86,9 @@ impl App {
             status_message: None,
             should_quit: false,
             today,
+            pending_g: false,
+            inline_edit: None,
+            undo_stack: UndoStack::default(),
         };
         app.reload()?;
         Ok(app)
@@ -105,7 +146,11 @@ impl App {
 
         match self.mode {
             Mode::Help => {
-                match key.code {
+                let code = match key.code {
+                    KeyCode::Char(c) => KeyCode::Char(normalize_ru_char(c)),
+                    other => other,
+                };
+                match code {
                     KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
                         self.mode = Mode::Normal;
                     }
@@ -114,6 +159,7 @@ impl App {
                 Ok(())
             }
             Mode::Normal => self.handle_normal_key(key),
+            Mode::InlineInput => self.handle_inline_key(key),
             _ => Ok(()),
         }
     }
@@ -121,7 +167,24 @@ impl App {
     fn handle_normal_key(&mut self, key: KeyEvent) -> Result<()> {
         self.status_message = None;
 
-        match key.code {
+        let normalized = match key.code {
+            // Keep '.' as toggle-completed on EN; RU 'ю' also normalizes to '.'.
+            KeyCode::Char('.') => KeyCode::Char('.'),
+            KeyCode::Char(c) => KeyCode::Char(normalize_ru_char(c)),
+            other => other,
+        };
+
+        if self.pending_g {
+            self.pending_g = false;
+            if normalized == KeyCode::Char('g') {
+                return self.jump_first();
+            }
+        }
+
+        match normalized {
+            KeyCode::Char('g') => {
+                self.pending_g = true;
+            }
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Tab => {
@@ -135,7 +198,34 @@ impl App {
             KeyCode::Char('G') => self.jump_last()?,
             KeyCode::Char('h') | KeyCode::Left => self.handle_left()?,
             KeyCode::Char('l') | KeyCode::Right => self.handle_right()?,
+            KeyCode::Char(' ') => self.toggle_complete()?,
+            KeyCode::Char('p') => self.cycle_priority()?,
+            KeyCode::Char('a') => self.start_add_inline()?,
+            KeyCode::Char('A') => self.start_add_child_inline()?,
+            KeyCode::Char('r') => self.start_rename_inline(),
+            KeyCode::Char('d') => self.delete_selected()?,
+            KeyCode::Char('u') => self.undo_last()?,
+            KeyCode::Char('J') => self.move_item_down()?,
+            KeyCode::Char('K') => self.move_item_up()?,
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_inline_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Esc => {
+                self.inline_edit = None;
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Enter => {
+                self.commit_inline_edit()?;
+            }
+            _ => {
+                if let Some(edit) = &mut self.inline_edit {
+                    edit.buffer.handle_key(key);
+                }
+            }
         }
         Ok(())
     }
@@ -171,6 +261,22 @@ impl App {
                 if self.selected_task_idx > 0 {
                     self.selected_task_idx -= 1;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn jump_first(&mut self) -> Result<()> {
+        match self.focus {
+            FocusPane::Workspaces => {
+                if self.selected_workspace_idx != 0 {
+                    self.selected_workspace_idx = 0;
+                    self.selected_task_idx = 0;
+                    self.reload()?;
+                }
+            }
+            FocusPane::Tasks => {
+                self.selected_task_idx = 0;
             }
         }
         Ok(())
@@ -251,5 +357,599 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn select_task_by_id(&mut self, id: &str) {
+        if let Some(idx) = self.visible_tasks.iter().position(|item| item.task.id == id) {
+            self.selected_task_idx = idx;
+        }
+    }
+
+    fn last_subtree_visible_idx(&self, root_idx: usize) -> usize {
+        let Some(root) = self.visible_tasks.get(root_idx) else {
+            return root_idx;
+        };
+        let root_depth = root.depth;
+        let mut idx = root_idx;
+        while let Some(next) = self.visible_tasks.get(idx + 1) {
+            if next.depth <= root_depth {
+                break;
+            }
+            idx += 1;
+        }
+        idx
+    }
+
+    fn toggle_complete(&mut self) -> Result<()> {
+        if self.focus != FocusPane::Tasks {
+            return Ok(());
+        }
+        let Some(item) = self.current_task().cloned() else {
+            return Ok(());
+        };
+        let next = !item.task.is_completed;
+        self.db.set_task_completed(&item.task.id, next)?;
+        self.undo_stack.push(UndoAction::ToggleComplete {
+            task_id: item.task.id.clone(),
+            prev_completed: item.task.is_completed,
+        });
+        self.reload()?;
+        self.select_task_by_id(&item.task.id);
+        Ok(())
+    }
+
+    fn cycle_priority(&mut self) -> Result<()> {
+        if self.focus != FocusPane::Tasks {
+            return Ok(());
+        }
+        let Some(item) = self.current_task().cloned() else {
+            return Ok(());
+        };
+        let next = item.task.priority.next();
+        self.db.set_task_priority(&item.task.id, next)?;
+        self.undo_stack.push(UndoAction::SetPriority {
+            task_id: item.task.id.clone(),
+            prev_priority: item.task.priority,
+        });
+        self.reload()?;
+        self.select_task_by_id(&item.task.id);
+        Ok(())
+    }
+
+    fn start_add_inline(&mut self) -> Result<()> {
+        match self.focus {
+            FocusPane::Workspaces => {
+                self.inline_edit = Some(InlineEditState {
+                    target: InlineTarget::CreateWorkspace,
+                    buffer: TextBuffer::new(""),
+                });
+                self.mode = Mode::InlineInput;
+            }
+            FocusPane::Tasks => {
+                let Some(ws) = self.current_workspace().cloned() else {
+                    return Ok(());
+                };
+                let (parent_id, insert_position, depth, after_visible_idx) =
+                    if let Some(item) = self.current_task().cloned() {
+                        let last_idx = self.last_subtree_visible_idx(self.selected_task_idx);
+                        (
+                            item.task.parent_id,
+                            item.task.position + 1,
+                            item.depth,
+                            Some(last_idx),
+                        )
+                    } else {
+                        (None, 0, 0, None)
+                    };
+                self.inline_edit = Some(InlineEditState {
+                    target: InlineTarget::CreateSiblingTask {
+                        workspace_id: ws.id,
+                        parent_id,
+                        insert_position,
+                        depth,
+                        after_visible_idx,
+                    },
+                    buffer: TextBuffer::new(""),
+                });
+                self.mode = Mode::InlineInput;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_add_child_inline(&mut self) -> Result<()> {
+        if self.focus != FocusPane::Tasks {
+            return Ok(());
+        }
+        let Some(item) = self.current_task().cloned() else {
+            return Ok(());
+        };
+        let parent_id = item.task.id.clone();
+        if item.task.is_collapsed {
+            self.db.set_task_collapsed(&parent_id, false)?;
+            self.reload()?;
+            self.select_task_by_id(&parent_id);
+        }
+
+        let insert_position = self
+            .workspace_tasks
+            .iter()
+            .filter(|t| t.parent_id.as_deref() == Some(parent_id.as_str()))
+            .map(|t| t.position)
+            .max()
+            .map(|p| p + 1)
+            .unwrap_or(0);
+
+        let after_visible_idx = self.last_subtree_visible_idx(self.selected_task_idx);
+        self.inline_edit = Some(InlineEditState {
+            target: InlineTarget::CreateChildTask {
+                workspace_id: item.task.workspace_id,
+                parent_id,
+                insert_position,
+                depth: item.depth + 1,
+                after_visible_idx,
+            },
+            buffer: TextBuffer::new(""),
+        });
+        self.mode = Mode::InlineInput;
+        Ok(())
+    }
+
+    fn start_rename_inline(&mut self) {
+        match self.focus {
+            FocusPane::Workspaces => {
+                let Some(ws) = self.current_workspace().cloned() else {
+                    return;
+                };
+                self.inline_edit = Some(InlineEditState {
+                    target: InlineTarget::RenameWorkspace {
+                        workspace_id: ws.id,
+                        prev_name: ws.name.clone(),
+                    },
+                    buffer: TextBuffer::new(ws.name),
+                });
+                self.mode = Mode::InlineInput;
+            }
+            FocusPane::Tasks => {
+                let Some(item) = self.current_task().cloned() else {
+                    return;
+                };
+                self.inline_edit = Some(InlineEditState {
+                    target: InlineTarget::RenameTask {
+                        task_id: item.task.id,
+                        prev_title: item.task.title.clone(),
+                    },
+                    buffer: TextBuffer::new(item.task.title),
+                });
+                self.mode = Mode::InlineInput;
+            }
+        }
+    }
+
+    fn commit_inline_edit(&mut self) -> Result<()> {
+        let Some(edit) = self.inline_edit.take() else {
+            self.mode = Mode::Normal;
+            return Ok(());
+        };
+        self.mode = Mode::Normal;
+
+        let text = edit.buffer.text().trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+
+        match edit.target {
+            InlineTarget::CreateWorkspace => {
+                let pos = self
+                    .workspaces
+                    .iter()
+                    .map(|w| w.position)
+                    .max()
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+                let created = self.db.create_workspace(text, pos)?;
+                self.reload()?;
+                if let Some(idx) = self.workspaces.iter().position(|w| w.id == created.id) {
+                    self.selected_workspace_idx = idx;
+                    self.selected_task_idx = 0;
+                    self.reload()?;
+                }
+            }
+            InlineTarget::RenameWorkspace {
+                workspace_id,
+                prev_name,
+            } => {
+                if text != prev_name {
+                    self.db.rename_workspace(&workspace_id, text)?;
+                    self.undo_stack.push(UndoAction::RenameWorkspace {
+                        workspace_id,
+                        prev_name,
+                    });
+                    self.reload()?;
+                }
+            }
+            InlineTarget::CreateSiblingTask {
+                workspace_id,
+                parent_id,
+                insert_position,
+                ..
+            } => {
+                self.db.shift_sibling_positions_from(
+                    &workspace_id,
+                    parent_id.as_deref(),
+                    insert_position,
+                )?;
+                let created = self.db.create_task(&NewTask {
+                    workspace_id,
+                    parent_id,
+                    title: text.to_string(),
+                    position: insert_position,
+                })?;
+                self.reload()?;
+                self.select_task_by_id(&created.id);
+            }
+            InlineTarget::CreateChildTask {
+                workspace_id,
+                parent_id,
+                insert_position,
+                ..
+            } => {
+                let created = self.db.create_task(&NewTask {
+                    workspace_id,
+                    parent_id: Some(parent_id),
+                    title: text.to_string(),
+                    position: insert_position,
+                })?;
+                self.reload()?;
+                self.select_task_by_id(&created.id);
+            }
+            InlineTarget::RenameTask {
+                task_id,
+                prev_title,
+            } => {
+                if text != prev_title {
+                    self.db.rename_task(&task_id, text)?;
+                    self.undo_stack.push(UndoAction::RenameTask {
+                        task_id: task_id.clone(),
+                        prev_title,
+                    });
+                    self.reload()?;
+                    self.select_task_by_id(&task_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_selected(&mut self) -> Result<()> {
+        match self.focus {
+            FocusPane::Workspaces => {
+                if self.workspaces.len() <= 1 {
+                    self.status_message = Some("Cannot delete last workspace".to_string());
+                    return Ok(());
+                }
+                let Some(ws) = self.current_workspace().cloned() else {
+                    return Ok(());
+                };
+                self.db.soft_delete_workspace(&ws.id)?;
+                self.undo_stack
+                    .push(UndoAction::DeleteWorkspace { workspace_id: ws.id });
+                self.status_message = Some("Deleted (u to undo)".to_string());
+                self.reload()?;
+            }
+            FocusPane::Tasks => {
+                let Some(item) = self.current_task().cloned() else {
+                    return Ok(());
+                };
+                self.db.soft_delete_task_subtree(&item.task.id)?;
+                self.undo_stack
+                    .push(UndoAction::DeleteTask { task_id: item.task.id });
+                self.status_message = Some("Deleted (u to undo)".to_string());
+                self.reload()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn undo_last(&mut self) -> Result<()> {
+        let Some(action) = self.undo_stack.pop() else {
+            self.status_message = Some("Nothing to undo".to_string());
+            return Ok(());
+        };
+
+        match action {
+            UndoAction::DeleteTask { task_id } => {
+                self.db.restore_task_subtree(&task_id)?;
+                self.reload()?;
+                self.select_task_by_id(&task_id);
+            }
+            UndoAction::DeleteWorkspace { workspace_id } => {
+                self.db.restore_workspace(&workspace_id)?;
+                self.reload()?;
+                if let Some(idx) = self.workspaces.iter().position(|w| w.id == workspace_id) {
+                    self.selected_workspace_idx = idx;
+                    self.selected_task_idx = 0;
+                    self.reload()?;
+                }
+            }
+            UndoAction::ToggleComplete {
+                task_id,
+                prev_completed,
+            } => {
+                self.db.set_task_completed(&task_id, prev_completed)?;
+                self.reload()?;
+                self.select_task_by_id(&task_id);
+            }
+            UndoAction::RenameTask {
+                task_id,
+                prev_title,
+            } => {
+                self.db.rename_task(&task_id, &prev_title)?;
+                self.reload()?;
+                self.select_task_by_id(&task_id);
+            }
+            UndoAction::RenameWorkspace {
+                workspace_id,
+                prev_name,
+            } => {
+                self.db.rename_workspace(&workspace_id, &prev_name)?;
+                self.reload()?;
+            }
+            UndoAction::SwapTasks { id_a, id_b } => {
+                self.db.swap_task_positions(&id_a, &id_b)?;
+                self.reload()?;
+                self.select_task_by_id(&id_a);
+            }
+            UndoAction::SwapWorkspaces { id_a, id_b } => {
+                self.db.swap_workspace_positions(&id_a, &id_b)?;
+                self.reload()?;
+                if let Some(idx) = self.workspaces.iter().position(|w| w.id == id_a) {
+                    self.selected_workspace_idx = idx;
+                }
+            }
+            UndoAction::SetPriority {
+                task_id,
+                prev_priority,
+            } => {
+                self.db.set_task_priority(&task_id, prev_priority)?;
+                self.reload()?;
+                self.select_task_by_id(&task_id);
+            }
+            UndoAction::SetDue {
+                task_id,
+                prev_due_date,
+                prev_due_time,
+            } => {
+                self.db.set_task_due(
+                    &task_id,
+                    prev_due_date.as_deref(),
+                    prev_due_time.as_deref(),
+                )?;
+                self.reload()?;
+                self.select_task_by_id(&task_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn move_item_down(&mut self) -> Result<()> {
+        self.swap_selected_item(1)
+    }
+
+    fn move_item_up(&mut self) -> Result<()> {
+        self.swap_selected_item(-1)
+    }
+
+    fn swap_selected_item(&mut self, delta: isize) -> Result<()> {
+        match self.focus {
+            FocusPane::Workspaces => {
+                let idx = self.selected_workspace_idx as isize;
+                let target = idx + delta;
+                if target < 0 || (target as usize) >= self.workspaces.len() {
+                    return Ok(());
+                }
+                let id_a = self.workspaces[idx as usize].id.clone();
+                let id_b = self.workspaces[target as usize].id.clone();
+                self.db.swap_workspace_positions(&id_a, &id_b)?;
+                self.undo_stack
+                    .push(UndoAction::SwapWorkspaces { id_a, id_b });
+                self.selected_workspace_idx = target as usize;
+                self.reload()?;
+            }
+            FocusPane::Tasks => {
+                if self.sort != SortMode::Manual {
+                    self.status_message = Some("Reorder requires Manual sort".to_string());
+                    return Ok(());
+                }
+                let Some(item) = self.current_task().cloned() else {
+                    return Ok(());
+                };
+                let siblings: Vec<&FlatTaskItem> = self
+                    .visible_tasks
+                    .iter()
+                    .filter(|i| i.task.parent_id == item.task.parent_id)
+                    .collect();
+                let Some(pos) = siblings.iter().position(|i| i.task.id == item.task.id) else {
+                    return Ok(());
+                };
+                let target = pos as isize + delta;
+                if target < 0 || (target as usize) >= siblings.len() {
+                    return Ok(());
+                }
+                let id_a = item.task.id.clone();
+                let id_b = siblings[target as usize].task.id.clone();
+                self.db.swap_task_positions(&id_a, &id_b)?;
+                self.undo_stack.push(UndoAction::SwapTasks {
+                    id_a: id_a.clone(),
+                    id_b,
+                });
+                self.reload()?;
+                self.select_task_by_id(&id_a);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Priority;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.handle_key(key(KeyCode::Char(c))).unwrap();
+        }
+    }
+
+    #[test]
+    fn gg_jumps_to_first_and_gj_resets_pending_g() {
+        let db = Database::open_in_memory().unwrap();
+        let ws = &db.list_workspaces().unwrap()[0];
+        for i in 0..3 {
+            db.create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: format!("Task {i}"),
+                position: i,
+            })
+            .unwrap();
+        }
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let mut app = App::new_with_today(db, today).unwrap();
+        app.handle_key(key(KeyCode::Char('G'))).unwrap();
+        assert_eq!(app.selected_task_idx, 2);
+
+        app.handle_key(key(KeyCode::Char('g'))).unwrap();
+        assert!(app.pending_g);
+        app.handle_key(key(KeyCode::Char('g'))).unwrap();
+        assert!(!app.pending_g);
+        assert_eq!(app.selected_task_idx, 0);
+
+        // g followed by j resets pending_g and moves down by 1
+        app.handle_key(key(KeyCode::Char('g'))).unwrap();
+        assert!(app.pending_g);
+        app.handle_key(key(KeyCode::Char('j'))).unwrap();
+        assert!(!app.pending_g);
+        assert_eq!(app.selected_task_idx, 1);
+
+        // RU 'п' + 'п' triggers gg
+        app.handle_key(key(KeyCode::Char('п'))).unwrap();
+        app.handle_key(key(KeyCode::Char('п'))).unwrap();
+        assert_eq!(app.selected_task_idx, 0);
+    }
+
+    #[test]
+    fn inline_create_and_rename_tasks_and_workspaces() {
+        let db = Database::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let mut app = App::new_with_today(db, today).unwrap();
+
+        // Empty Enter cancels creation without writing to DB
+        app.handle_key(key(KeyCode::Char('a'))).unwrap();
+        assert_eq!(app.mode, Mode::InlineInput);
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.visible_tasks.is_empty());
+
+        // Create root task
+        app.handle_key(key(KeyCode::Char('a'))).unwrap();
+        type_text(&mut app, "First task");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.visible_tasks.len(), 1);
+        assert_eq!(app.visible_tasks[0].task.title, "First task");
+
+        // Create nested child task with 'A'
+        app.handle_key(key(KeyCode::Char('A'))).unwrap();
+        type_text(&mut app, "Subtask");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.visible_tasks.len(), 2);
+        assert_eq!(app.visible_tasks[1].depth, 1);
+        assert_eq!(app.visible_tasks[1].task.title, "Subtask");
+
+        // Rename subtask with 'r'
+        app.handle_key(key(KeyCode::Char('r'))).unwrap();
+        app.handle_key(key(KeyCode::Backspace)).unwrap();
+        type_text(&mut app, "k 1");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.visible_tasks[1].task.title, "Subtask 1");
+
+        // Create and rename workspace
+        app.handle_key(key(KeyCode::Tab)).unwrap();
+        assert_eq!(app.focus, FocusPane::Workspaces);
+        app.handle_key(key(KeyCode::Char('ф'))).unwrap(); // RU 'a'
+        type_text(&mut app, "Work");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.workspaces.len(), 2);
+        assert_eq!(app.workspaces[1].name, "Work");
+    }
+
+    #[test]
+    fn delete_blocks_last_workspace_and_undo_reverts_mutations() {
+        let db = Database::open_in_memory().unwrap();
+        let ws = &db.list_workspaces().unwrap()[0];
+        db.create_task(&NewTask {
+            workspace_id: ws.id.clone(),
+            parent_id: None,
+            title: "Task A".into(),
+            position: 0,
+        })
+        .unwrap();
+        db.create_task(&NewTask {
+            workspace_id: ws.id.clone(),
+            parent_id: None,
+            title: "Task B".into(),
+            position: 1,
+        })
+        .unwrap();
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let mut app = App::new_with_today(db, today).unwrap();
+
+        // Last workspace cannot be deleted
+        app.handle_key(key(KeyCode::Tab)).unwrap();
+        app.handle_key(key(KeyCode::Char('d'))).unwrap();
+        assert_eq!(app.workspaces.len(), 1);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Cannot delete last workspace")
+        );
+
+        // Back to Tasks: toggle complete, cycle priority, swap down, delete, then undo all
+        app.handle_key(key(KeyCode::Tab)).unwrap();
+        app.handle_key(key(KeyCode::Char(' '))).unwrap();
+        assert!(app.visible_tasks[0].task.is_completed);
+
+        app.handle_key(key(KeyCode::Char('p'))).unwrap();
+        assert_eq!(app.visible_tasks[0].task.priority, Priority::Low);
+
+        app.handle_key(key(KeyCode::Char('J'))).unwrap();
+        assert_eq!(app.visible_tasks[1].task.title, "Task A");
+
+        app.handle_key(key(KeyCode::Char('d'))).unwrap();
+        assert_eq!(app.visible_tasks.len(), 1);
+        assert_eq!(app.status_message.as_deref(), Some("Deleted (u to undo)"));
+
+        // Undo delete
+        app.handle_key(key(KeyCode::Char('u'))).unwrap();
+        assert_eq!(app.visible_tasks.len(), 2);
+        assert_eq!(app.visible_tasks[1].task.title, "Task A");
+
+        // Undo swap
+        app.handle_key(key(KeyCode::Char('u'))).unwrap();
+        assert_eq!(app.visible_tasks[0].task.title, "Task A");
+
+        // Undo priority
+        app.handle_key(key(KeyCode::Char('u'))).unwrap();
+        assert_eq!(app.visible_tasks[0].task.priority, Priority::None);
+
+        // Undo toggle complete
+        app.handle_key(key(KeyCode::Char('u'))).unwrap();
+        assert!(!app.visible_tasks[0].task.is_completed);
     }
 }
