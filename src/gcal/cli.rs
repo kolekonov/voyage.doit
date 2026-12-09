@@ -6,7 +6,10 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 
 use crate::db::Database;
-use crate::gcal::auth::{ensure_valid_access_token, parse_credentials_json, run_oauth_setup_flow};
+use crate::gcal::auth::{
+    embedded_client_credentials, ensure_valid_access_token, parse_credentials_json,
+    run_oauth_setup_flow,
+};
 use crate::gcal::client::HttpCalendarClient;
 use crate::gcal::config::GcalConfig;
 use crate::gcal::sync::sync_once;
@@ -54,7 +57,7 @@ fn parse_gcal_args(args: &[String]) -> Result<GcalSubcommand> {
         return Ok(GcalSubcommand::Help);
     }
     match args[0].as_str() {
-        "setup" => parse_setup_args(&args[1..]),
+        "setup" | "login" => parse_setup_args(&args[1..]),
         "status" => Ok(GcalSubcommand::Status),
         "sync" => Ok(GcalSubcommand::Sync),
         "enable" => Ok(GcalSubcommand::Enable),
@@ -113,6 +116,7 @@ pub fn print_main_help() {
 pub fn print_gcal_help() {
     println!(
         "Управление Google Calendar:\n  \
+         voyage-doit gcal login [--calendar <id>] [--workspace <name>]\n  \
          voyage-doit gcal setup [--credentials <path>] [--calendar <id>] [--workspace <name>]\n  \
          voyage-doit gcal status    Статус синхронизации\n  \
          voyage-doit gcal sync      Одноразовая синхронизация\n  \
@@ -152,6 +156,8 @@ fn cmd_setup(
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("не удалось прочитать {}", path.display()))?;
         let creds = parse_credentials_json(&raw)?;
+        (creds.client_id, creds.client_secret)
+    } else if let Some(creds) = embedded_client_credentials() {
         (creds.client_id, creds.client_secret)
     } else {
         let cid = prompt_line("Google OAuth client_id: ")?;
@@ -300,6 +306,14 @@ mod tests {
         assert_eq!(
             parse_args(["voyage-doit", "gcal", "status"]).unwrap(),
             CliCommand::Gcal(GcalSubcommand::Status)
+        );
+        assert_eq!(
+            parse_args(["voyage-doit", "gcal", "login"]).unwrap(),
+            CliCommand::Gcal(GcalSubcommand::Setup {
+                credentials_path: None,
+                calendar_id: None,
+                workspace_name: None,
+            })
         );
         assert_eq!(
             parse_args([

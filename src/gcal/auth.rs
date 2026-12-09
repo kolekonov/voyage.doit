@@ -13,6 +13,30 @@ const OAUTH_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar";
 
+/// Built-in Desktop OAuth2 client credentials (can be hardcoded here or set via env at compile time).
+pub const DEFAULT_CLIENT_ID: &str = match option_env!("VOYAGE_GCAL_CLIENT_ID") {
+    Some(v) => v,
+    None => "",
+};
+pub const DEFAULT_CLIENT_SECRET: &str = match option_env!("VOYAGE_GCAL_CLIENT_SECRET") {
+    Some(v) => v,
+    None => "",
+};
+
+/// Returns embedded Desktop OAuth2 credentials when configured.
+pub fn embedded_client_credentials() -> Option<ClientCredentials> {
+    let id = DEFAULT_CLIENT_ID.trim();
+    let secret = DEFAULT_CLIENT_SECRET.trim();
+    if id.is_empty() || secret.is_empty() {
+        None
+    } else {
+        Some(ClientCredentials {
+            client_id: id.to_string(),
+            client_secret: secret.to_string(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientCredentials {
     pub client_id: String,
