@@ -4,7 +4,8 @@
 
 - Выполнено:
   - Этап 1 — БД (`set_task_notes`), Undo (`UpdateTaskNotes`) и `MultiLineBuffer` (`80f9bba`)
-- Следующий: Этап 2 — Markdown-парсер и рендерер в `ratatui::text::Line`
+  - Этап 2 — Markdown-парсер и рендерер в `ratatui::text::Line` (`b347238`)
+- Следующий: Этап 3 — Состояние модалки и обработка клавиш в `App`
 - Нерешённые проблемы: нет
 
 ---
