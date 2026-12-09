@@ -85,3 +85,76 @@ pub struct NewTask {
     pub title: String,
     pub position: i64,
 }
+
+/// Active application input/interaction mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Normal,
+    InlineInput,
+    DateInput,
+    Search,
+    Help,
+}
+
+/// Currently focused pane in the 2-pane layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusPane {
+    Workspaces,
+    #[default]
+    Tasks,
+}
+
+/// Active task filter mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilterMode {
+    #[default]
+    All,
+    TodayAndOverdue,
+    Scheduled,
+}
+
+impl FilterMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::TodayAndOverdue,
+            Self::TodayAndOverdue => Self::Scheduled,
+            Self::Scheduled => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::TodayAndOverdue => "Today & Overdue",
+            Self::Scheduled => "Scheduled",
+        }
+    }
+}
+
+/// Active task sort mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortMode {
+    #[default]
+    Manual,
+    DueDate,
+    Priority,
+}
+
+impl SortMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Manual => Self::DueDate,
+            Self::DueDate => Self::Priority,
+            Self::Priority => Self::Manual,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual",
+            Self::DueDate => "Due Date",
+            Self::Priority => "Priority",
+        }
+    }
+}
