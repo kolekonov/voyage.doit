@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::date::parse_due_input;
 use crate::db::Database;
-use crate::input::{normalize_ru_char, TextBuffer};
+use crate::input::{normalize_ru_char, MultiLineBuffer, TextBuffer};
 use crate::models::{FilterMode, FocusPane, Mode, NewTask, SortMode, Task, Workspace};
 use crate::tree::{build_visible_tasks, FlatTaskItem};
 use crate::undo::{UndoAction, UndoStack};
@@ -50,6 +50,15 @@ pub struct DateEditState {
     pub buffer: TextBuffer,
 }
 
+#[derive(Debug, Clone)]
+pub struct DescriptionModalState {
+    pub task_id: String,
+    pub task_title: String,
+    pub prev_notes: Option<String>,
+    pub scroll_offset: u16,
+    pub editor: MultiLineBuffer,
+}
+
 pub struct App {
     pub db: Database,
     pub workspaces: Vec<Workspace>,
@@ -71,6 +80,7 @@ pub struct App {
     pub pending_d: bool,
     pub inline_edit: Option<InlineEditState>,
     pub date_edit: Option<DateEditState>,
+    pub description_modal: Option<DescriptionModalState>,
     pub search_buffer: TextBuffer,
     pub prev_search_query: String,
     pub undo_stack: UndoStack,
@@ -103,6 +113,7 @@ impl App {
             pending_d: false,
             inline_edit: None,
             date_edit: None,
+            description_modal: None,
             search_buffer: TextBuffer::default(),
             prev_search_query: String::new(),
             undo_stack: UndoStack::default(),
@@ -179,6 +190,8 @@ impl App {
             Mode::InlineInput => self.handle_inline_key(key),
             Mode::DateInput => self.handle_date_key(key),
             Mode::Search => self.handle_search_key(key),
+            Mode::DescriptionView => self.handle_description_view_key(key),
+            Mode::DescriptionEdit => self.handle_description_edit_key(key),
         }
     }
 
@@ -248,9 +261,127 @@ impl App {
                 self.rebuild_visible_tasks();
             }
             KeyCode::Char('/') => self.start_search(),
+            KeyCode::Enter => self.handle_enter(),
             KeyCode::Esc => self.reset_search_or_filter(),
             _ => {}
         }
+        Ok(())
+    }
+
+    fn handle_enter(&mut self) {
+        match self.focus {
+            FocusPane::Workspaces => {
+                self.focus = FocusPane::Tasks;
+            }
+            FocusPane::Tasks => {
+                let Some(item) = self.visible_tasks.get(self.selected_task_idx) else {
+                    return;
+                };
+                let task = &item.task;
+                self.description_modal = Some(DescriptionModalState {
+                    task_id: task.id.clone(),
+                    task_title: task.title.clone(),
+                    prev_notes: task.notes.clone(),
+                    scroll_offset: 0,
+                    editor: MultiLineBuffer::new(task.notes.as_deref().unwrap_or("")),
+                });
+                self.mode = Mode::DescriptionView;
+            }
+        }
+    }
+
+    fn handle_description_view_key(&mut self, key: KeyEvent) -> Result<()> {
+        let normalized = match key.code {
+            KeyCode::Char(c) => KeyCode::Char(normalize_ru_char(c)),
+            other => other,
+        };
+
+        match normalized {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+                self.description_modal = None;
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('e') | KeyCode::Char('i') => {
+                if let Some(modal) = &mut self.description_modal {
+                    modal.editor = MultiLineBuffer::new(modal.prev_notes.as_deref().unwrap_or(""));
+                    self.mode = Mode::DescriptionEdit;
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(modal) = &mut self.description_modal {
+                    modal.scroll_offset = modal.scroll_offset.saturating_add(1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if let Some(modal) = &mut self.description_modal {
+                    modal.scroll_offset = modal.scroll_offset.saturating_sub(1);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(modal) = &mut self.description_modal {
+                    modal.scroll_offset = modal.scroll_offset.saturating_add(10);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(modal) = &mut self.description_modal {
+                    modal.scroll_offset = modal.scroll_offset.saturating_sub(10);
+                }
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                if let Some(modal) = &mut self.description_modal {
+                    modal.scroll_offset = 0;
+                }
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                if let Some(modal) = &mut self.description_modal {
+                    modal.scroll_offset = u16::MAX;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_description_edit_key(&mut self, key: KeyEvent) -> Result<()> {
+        let is_ctrl_s = key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char(c) if normalize_ru_char(c) == 's');
+
+        if is_ctrl_s {
+            return self.commit_description_edit();
+        }
+
+        if key.code == KeyCode::Esc {
+            self.mode = Mode::DescriptionView;
+            return Ok(());
+        }
+
+        if let Some(modal) = &mut self.description_modal {
+            modal.editor.handle_key(key);
+        }
+        Ok(())
+    }
+
+    fn commit_description_edit(&mut self) -> Result<()> {
+        let Some(modal) = self.description_modal.take() else {
+            self.mode = Mode::Normal;
+            return Ok(());
+        };
+
+        let raw_text = modal.editor.text();
+        let next_notes = (!raw_text.trim().is_empty()).then_some(raw_text);
+
+        if next_notes != modal.prev_notes {
+            self.db
+                .set_task_notes(&modal.task_id, next_notes.as_deref())?;
+            self.undo_stack.push(UndoAction::UpdateTaskNotes {
+                task_id: modal.task_id.clone(),
+                prev_notes: modal.prev_notes,
+            });
+            self.reload()?;
+            self.select_task_by_id(&modal.task_id);
+        }
+
+        self.mode = Mode::Normal;
         Ok(())
     }
 
@@ -1246,5 +1377,53 @@ mod tests {
         app.handle_key(key(KeyCode::Char('s'))).unwrap();
         assert_eq!(app.sort, SortMode::Priority);
         assert_eq!(app.visible_tasks[0].task.title, "Write report");
+    }
+
+    #[test]
+    fn description_modal_view_edit_save_cancel_and_undo() {
+        let db = Database::open_in_memory().unwrap();
+        db.init_schema_and_seed().unwrap();
+        let mut app = App::new(db).unwrap();
+
+        // Empty task list: Enter does nothing
+        assert!(app.visible_tasks.is_empty());
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Add a task
+        app.handle_key(key(KeyCode::Char('a'))).unwrap();
+        type_text(&mut app, "Task with md");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.visible_tasks.len(), 1);
+
+        // Enter on task opens DescriptionView
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::DescriptionView);
+
+        // 'e' enters DescriptionEdit, type multiline text, Esc cancels back to View
+        app.handle_key(key(KeyCode::Char('e'))).unwrap();
+        assert_eq!(app.mode, Mode::DescriptionEdit);
+        type_text(&mut app, "draft");
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::DescriptionView);
+        assert_eq!(app.visible_tasks[0].task.notes, None);
+
+        // 'i' enters DescriptionEdit, type multiline markdown, Ctrl+S saves and closes
+        app.handle_key(key(KeyCode::Char('i'))).unwrap();
+        assert_eq!(app.mode, Mode::DescriptionEdit);
+        type_text(&mut app, "# План");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        type_text(&mut app, "- [ ] шаг 1");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.visible_tasks[0].task.notes.as_deref(),
+            Some("# План\n- [ ] шаг 1")
+        );
+
+        // Undo reverts notes back to None
+        app.handle_key(key(KeyCode::Char('u'))).unwrap();
+        assert_eq!(app.visible_tasks[0].task.notes, None);
     }
 }

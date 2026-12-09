@@ -95,6 +95,8 @@ pub enum Mode {
     DateInput,
     Search,
     Help,
+    DescriptionView,
+    DescriptionEdit,
 }
 
 /// Currently focused pane in the 2-pane layout.

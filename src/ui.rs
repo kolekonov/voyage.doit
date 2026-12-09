@@ -322,6 +322,8 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         Mode::DateInput => (" DATE ", Color::Yellow),
         Mode::Search => (" SEARCH ", Color::Magenta),
         Mode::Help => (" HELP ", Color::Cyan),
+        Mode::DescriptionView => (" NOTES ", Color::Cyan),
+        Mode::DescriptionEdit => (" EDIT NOTES ", Color::Green),
     };
 
     let (center_spans, center_len): (Vec<Span>, usize) = match app.mode {
