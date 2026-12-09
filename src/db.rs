@@ -1,0 +1,721 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use uuid::Uuid;
+
+use crate::models::{NewTask, Priority, Task, Workspace};
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    parent_id TEXT REFERENCES tasks(id),
+    title TEXT NOT NULL,
+    notes TEXT,
+    is_completed INTEGER NOT NULL DEFAULT 0,
+    priority INTEGER NOT NULL DEFAULT 0,
+    position INTEGER NOT NULL,
+    due_date TEXT,
+    due_time TEXT,
+    duration_minutes INTEGER DEFAULT 60,
+    is_collapsed INTEGER NOT NULL DEFAULT 0,
+    gcal_event_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_synced_at TEXT,
+    deleted_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks(workspace_id, deleted_at, position);
+CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id, deleted_at, position);
+CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_date, deleted_at);
+"#;
+
+const TASK_COLUMNS: &str = "id, workspace_id, parent_id, title, notes, is_completed, priority, \
+    position, due_date, due_time, duration_minutes, is_collapsed, gcal_event_id, \
+    created_at, updated_at, last_synced_at, deleted_at";
+
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    /// Opens or creates the SQLite database at `path` and initializes schema/seed data.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create db directory {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed to open sqlite db {}", path.display()))?;
+        let db = Self { conn };
+        db.configure_and_init()?;
+        Ok(db)
+    }
+
+    /// Opens an in-memory SQLite database (used for unit tests).
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("failed to open in-memory sqlite db")?;
+        let db = Self { conn };
+        db.configure_and_init()?;
+        Ok(db)
+    }
+
+    pub fn default_db_path() -> Result<PathBuf> {
+        let base = dirs::data_dir().context("could not resolve platform data directory")?;
+        Ok(base.join("tasktui").join("tasks.db"))
+    }
+
+    fn configure_and_init(&self) -> Result<()> {
+        self.conn
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
+            .context("failed to set SQLite pragmas")?;
+        self.init_schema_and_seed()?;
+        self.purge_orphaned_soft_deletes()?;
+        Ok(())
+    }
+
+    pub fn init_schema_and_seed(&self) -> Result<()> {
+        self.conn
+            .execute_batch(SCHEMA_SQL)
+            .context("failed to create SQLite schema")?;
+
+        let active_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM workspaces WHERE deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+
+        if active_count == 0 {
+            self.create_workspace("Inbox", 0)?;
+        }
+        Ok(())
+    }
+
+    /// Purges soft-deleted rows that have no remote Google Calendar event to delete.
+    pub fn purge_orphaned_soft_deletes(&self) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM tasks WHERE deleted_at IS NOT NULL AND gcal_event_id IS NULL",
+            [],
+        )?;
+        // Only purge soft-deleted workspaces once all their tasks (including synced ones) are gone.
+        tx.execute(
+            "DELETE FROM workspaces WHERE deleted_at IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.workspace_id = workspaces.id)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_workspaces(&self) -> Result<Vec<Workspace>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, position, created_at, updated_at, deleted_at \
+             FROM workspaces WHERE deleted_at IS NULL \
+             ORDER BY position ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_workspace)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_workspace(&self, name: &str, position: i64) -> Result<Workspace> {
+        let id = Uuid::new_v4().to_string();
+        let now = now_rfc3339();
+        self.conn.execute(
+            "INSERT INTO workspaces (id, name, position, created_at, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?4, NULL)",
+            params![id, name, position, now],
+        )?;
+        Ok(Workspace {
+            id,
+            name: name.to_string(),
+            position,
+            created_at: now.clone(),
+            updated_at: now,
+            deleted_at: None,
+        })
+    }
+
+    pub fn rename_workspace(&self, id: &str, name: &str) -> Result<()> {
+        let now = now_rfc3339();
+        self.conn.execute(
+            "UPDATE workspaces SET name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![name, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn soft_delete_workspace(&self, id: &str) -> Result<()> {
+        let now = now_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE tasks SET deleted_at = ?1, updated_at = ?1 \
+             WHERE workspace_id = ?2 AND deleted_at IS NULL",
+            params![now, id],
+        )?;
+        tx.execute(
+            "UPDATE workspaces SET deleted_at = ?1, updated_at = ?1 \
+             WHERE id = ?2 AND deleted_at IS NULL",
+            params![now, id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn restore_workspace(&self, id: &str) -> Result<()> {
+        let deleted_at: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT deleted_at FROM workspaces WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        let Some(ts) = deleted_at else {
+            return Ok(());
+        };
+
+        let now = now_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE workspaces SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET deleted_at = NULL, updated_at = ?1 \
+             WHERE workspace_id = ?2 AND deleted_at = ?3",
+            params![now, id, ts],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn swap_workspace_positions(&self, id_a: &str, id_b: &str) -> Result<()> {
+        swap_positions_in_table(&self.conn, "workspaces", id_a, id_b)
+    }
+
+    pub fn list_tasks_by_workspace(&self, workspace_id: &str) -> Result<Vec<Task>> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM tasks \
+             WHERE workspace_id = ?1 AND deleted_at IS NULL \
+             ORDER BY position ASC, created_at ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![workspace_id], row_to_task)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_active_tasks(&self) -> Result<Vec<Task>> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM tasks \
+             WHERE deleted_at IS NULL \
+             ORDER BY position ASC, created_at ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], row_to_task)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_task(&self, new_task: &NewTask) -> Result<Task> {
+        let id = Uuid::new_v4().to_string();
+        let now = now_rfc3339();
+        self.conn.execute(
+            "INSERT INTO tasks (
+                id, workspace_id, parent_id, title, notes, is_completed, priority,
+                position, due_date, due_time, duration_minutes, is_collapsed,
+                gcal_event_id, created_at, updated_at, last_synced_at, deleted_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, NULL, 0, 0,
+                ?5, NULL, NULL, 60, 0,
+                NULL, ?6, ?6, NULL, NULL
+            )",
+            params![
+                id,
+                new_task.workspace_id,
+                new_task.parent_id,
+                new_task.title,
+                new_task.position,
+                now
+            ],
+        )?;
+        Ok(Task {
+            id,
+            workspace_id: new_task.workspace_id.clone(),
+            parent_id: new_task.parent_id.clone(),
+            title: new_task.title.clone(),
+            notes: None,
+            is_completed: false,
+            priority: Priority::None,
+            position: new_task.position,
+            due_date: None,
+            due_time: None,
+            duration_minutes: 60,
+            is_collapsed: false,
+            gcal_event_id: None,
+            created_at: now.clone(),
+            updated_at: now,
+            last_synced_at: None,
+            deleted_at: None,
+        })
+    }
+
+    pub fn rename_task(&self, id: &str, title: &str) -> Result<()> {
+        let now = now_rfc3339();
+        self.conn.execute(
+            "UPDATE tasks SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![title, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_completed(&self, id: &str, is_completed: bool) -> Result<()> {
+        let now = now_rfc3339();
+        self.conn.execute(
+            "UPDATE tasks SET is_completed = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i32::from(is_completed), now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_priority(&self, id: &str, priority: Priority) -> Result<()> {
+        let now = now_rfc3339();
+        self.conn.execute(
+            "UPDATE tasks SET priority = ?1, updated_at = ?2 WHERE id = ?3",
+            params![priority.as_i32(), now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_due(
+        &self,
+        id: &str,
+        due_date: Option<&str>,
+        due_time: Option<&str>,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        self.conn.execute(
+            "UPDATE tasks SET due_date = ?1, due_time = ?2, updated_at = ?3 WHERE id = ?4",
+            params![due_date, due_time, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_collapsed(&self, id: &str, is_collapsed: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET is_collapsed = ?1 WHERE id = ?2",
+            params![i32::from(is_collapsed), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn shift_sibling_positions_from(
+        &self,
+        workspace_id: &str,
+        parent_id: Option<&str>,
+        from_pos: i64,
+    ) -> Result<()> {
+        match parent_id {
+            Some(pid) => {
+                self.conn.execute(
+                    "UPDATE tasks SET position = position + 1 \
+                     WHERE workspace_id = ?1 AND parent_id = ?2 \
+                     AND deleted_at IS NULL AND position >= ?3",
+                    params![workspace_id, pid, from_pos],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "UPDATE tasks SET position = position + 1 \
+                     WHERE workspace_id = ?1 AND parent_id IS NULL \
+                     AND deleted_at IS NULL AND position >= ?2",
+                    params![workspace_id, from_pos],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Soft-deletes `id` and all its active descendants using a shared timestamp.
+    pub fn soft_delete_task_subtree(&self, id: &str) -> Result<()> {
+        let now = now_rfc3339();
+        self.conn.execute(
+            "WITH RECURSIVE subtree(id) AS (
+                SELECT ?1
+                UNION ALL
+                SELECT t.id FROM tasks t
+                JOIN subtree s ON t.parent_id = s.id
+            )
+            UPDATE tasks SET deleted_at = ?2, updated_at = ?2
+            WHERE id IN (SELECT id FROM subtree) AND deleted_at IS NULL",
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
+    /// Restores `id` and descendants that were soft-deleted in the same batch.
+    pub fn restore_task_subtree(&self, id: &str) -> Result<()> {
+        let deleted_at: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT deleted_at FROM tasks WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        let Some(ts) = deleted_at else {
+            return Ok(());
+        };
+
+        let now = now_rfc3339();
+        self.conn.execute(
+            "WITH RECURSIVE subtree(id) AS (
+                SELECT ?1
+                UNION ALL
+                SELECT t.id FROM tasks t
+                JOIN subtree s ON t.parent_id = s.id
+            )
+            UPDATE tasks SET deleted_at = NULL, updated_at = ?2
+            WHERE id IN (SELECT id FROM subtree) AND deleted_at = ?3",
+            params![id, now, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn swap_task_positions(&self, id_a: &str, id_b: &str) -> Result<()> {
+        swap_positions_in_table(&self.conn, "tasks", id_a, id_b)
+    }
+}
+
+fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339()
+}
+
+fn swap_positions_in_table(
+    conn: &Connection,
+    table: &str,
+    id_a: &str,
+    id_b: &str,
+) -> Result<()> {
+    let select_sql = format!("SELECT position FROM {table} WHERE id = ?1");
+    let update_sql = format!("UPDATE {table} SET position = ?1, updated_at = ?2 WHERE id = ?3");
+
+    let tx = conn.unchecked_transaction()?;
+    let pos_a: i64 = tx.query_row(&select_sql, params![id_a], |r| r.get(0))?;
+    let pos_b: i64 = tx.query_row(&select_sql, params![id_b], |r| r.get(0))?;
+    let now = now_rfc3339();
+    tx.execute(&update_sql, params![pos_b, now, id_a])?;
+    tx.execute(&update_sql, params![pos_a, now, id_b])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn row_to_workspace(row: &Row<'_>) -> rusqlite::Result<Workspace> {
+    Ok(Workspace {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        position: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+        deleted_at: row.get(5)?,
+    })
+}
+
+fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        parent_id: row.get(2)?,
+        title: row.get(3)?,
+        notes: row.get(4)?,
+        is_completed: row.get::<_, i32>(5)? != 0,
+        priority: Priority::from_i32(row.get(6)?),
+        position: row.get(7)?,
+        due_date: row.get(8)?,
+        due_time: row.get(9)?,
+        duration_minutes: row.get::<_, Option<i64>>(10)?.unwrap_or(60),
+        is_collapsed: row.get::<_, i32>(11)? != 0,
+        gcal_event_id: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+        last_synced_at: row.get(15)?,
+        deleted_at: row.get(16)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_seeds_default_inbox_without_duplicates() {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let workspaces = db.list_workspaces().expect("list workspaces");
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].name, "Inbox");
+        assert_eq!(workspaces[0].position, 0);
+        assert!(!workspaces[0].id.is_empty());
+
+        db.init_schema_and_seed().expect("re-init");
+        let workspaces_after = db.list_workspaces().expect("list workspaces");
+        assert_eq!(workspaces_after.len(), 1);
+    }
+
+    #[test]
+    fn startup_purge_removes_only_unsynced_soft_deletes() {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let ws = &db.list_workspaces().unwrap()[0];
+
+        let t_local = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "Local deleted".into(),
+                position: 0,
+            })
+            .unwrap();
+        let t_synced = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "Synced deleted".into(),
+                position: 1,
+            })
+            .unwrap();
+
+        db.conn
+            .execute(
+                "UPDATE tasks SET gcal_event_id = 'gcal-123' WHERE id = ?1",
+                params![t_synced.id],
+            )
+            .unwrap();
+
+        db.soft_delete_task_subtree(&t_local.id).unwrap();
+        db.soft_delete_task_subtree(&t_synced.id).unwrap();
+
+        db.purge_orphaned_soft_deletes().unwrap();
+
+        let count_local: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE id = ?1",
+                params![t_local.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let count_synced: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE id = ?1",
+                params![t_synced.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        assert_eq!(count_local, 0);
+        assert_eq!(count_synced, 1);
+    }
+
+    #[test]
+    fn create_and_list_tasks_ordered_by_position() {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let ws = &db.list_workspaces().unwrap()[0];
+
+        let root_b = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "Second".into(),
+                position: 1,
+            })
+            .unwrap();
+        let root_a = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "First".into(),
+                position: 0,
+            })
+            .unwrap();
+        let child = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: Some(root_a.id.clone()),
+                title: "Subtask".into(),
+                position: 0,
+            })
+            .unwrap();
+
+        let tasks = db.list_tasks_by_workspace(&ws.id).unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].id, root_a.id);
+        assert_eq!(tasks[1].id, child.id);
+        assert_eq!(tasks[2].id, root_b.id);
+    }
+
+    #[test]
+    fn soft_delete_and_restore_recursive_subtree() {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let ws = &db.list_workspaces().unwrap()[0];
+
+        let root = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "Root".into(),
+                position: 0,
+            })
+            .unwrap();
+        let child = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: Some(root.id.clone()),
+                title: "Child".into(),
+                position: 0,
+            })
+            .unwrap();
+        let grandchild = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: Some(child.id.clone()),
+                title: "Grandchild".into(),
+                position: 0,
+            })
+            .unwrap();
+        let sibling = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "Sibling".into(),
+                position: 1,
+            })
+            .unwrap();
+
+        db.soft_delete_task_subtree(&root.id).unwrap();
+        let active_after_delete = db.list_tasks_by_workspace(&ws.id).unwrap();
+        assert_eq!(active_after_delete.len(), 1);
+        assert_eq!(active_after_delete[0].id, sibling.id);
+
+        db.restore_task_subtree(&root.id).unwrap();
+        let active_after_restore = db.list_tasks_by_workspace(&ws.id).unwrap();
+        assert_eq!(active_after_restore.len(), 4);
+        assert!(active_after_restore.iter().any(|t| t.id == grandchild.id));
+    }
+
+    #[test]
+    fn swap_task_and_workspace_positions() {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let ws1 = db.list_workspaces().unwrap()[0].clone();
+        let ws2 = db.create_workspace("Work", 1).unwrap();
+
+        db.swap_workspace_positions(&ws1.id, &ws2.id).unwrap();
+        let wss = db.list_workspaces().unwrap();
+        assert_eq!(wss[0].id, ws2.id);
+        assert_eq!(wss[1].id, ws1.id);
+
+        let t1 = db
+            .create_task(&NewTask {
+                workspace_id: ws1.id.clone(),
+                parent_id: None,
+                title: "A".into(),
+                position: 0,
+            })
+            .unwrap();
+        let t2 = db
+            .create_task(&NewTask {
+                workspace_id: ws1.id.clone(),
+                parent_id: None,
+                title: "B".into(),
+                position: 1,
+            })
+            .unwrap();
+
+        db.swap_task_positions(&t1.id, &t2.id).unwrap();
+        let tasks = db.list_tasks_by_workspace(&ws1.id).unwrap();
+        assert_eq!(tasks[0].id, t2.id);
+        assert_eq!(tasks[1].id, t1.id);
+    }
+
+    #[test]
+    fn mutations_bump_updated_at() {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let ws = &db.list_workspaces().unwrap()[0];
+        let task = db
+            .create_task(&NewTask {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                title: "Initial".into(),
+                position: 0,
+            })
+            .unwrap();
+
+        let old_ts = "2020-01-01T00:00:00+00:00";
+        let reset_ts = || {
+            db.conn
+                .execute(
+                    "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+                    params![old_ts, task.id],
+                )
+                .unwrap();
+        };
+        let get_ts = || -> String {
+            db.conn
+                .query_row(
+                    "SELECT updated_at FROM tasks WHERE id = ?1",
+                    params![task.id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        reset_ts();
+        db.rename_task(&task.id, "Renamed").unwrap();
+        assert_ne!(get_ts(), old_ts);
+
+        reset_ts();
+        db.set_task_completed(&task.id, true).unwrap();
+        assert_ne!(get_ts(), old_ts);
+
+        reset_ts();
+        db.set_task_priority(&task.id, Priority::High).unwrap();
+        assert_ne!(get_ts(), old_ts);
+
+        reset_ts();
+        db.set_task_due(&task.id, Some("2026-12-15"), Some("14:30"))
+            .unwrap();
+        assert_ne!(get_ts(), old_ts);
+
+        reset_ts();
+        db.soft_delete_task_subtree(&task.id).unwrap();
+        assert_ne!(get_ts(), old_ts);
+    }
+}
