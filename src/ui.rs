@@ -2,11 +2,12 @@ use chrono::NaiveDate;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{App, InlineTarget};
+use crate::app::{App, DescriptionModalState, InlineTarget};
 use crate::date::{classify_due_date, DueStatus};
+use crate::markdown::render_markdown;
 use crate::models::{FocusPane, Mode, Priority};
 use crate::tree::{
     selected_task_breadcrumb, workspace_active_count, workspace_completion_counts, FlatTaskItem,
@@ -33,6 +34,8 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     if app.mode == Mode::Help {
         render_help_modal(frame, frame.area());
+    } else if matches!(app.mode, Mode::DescriptionView | Mode::DescriptionEdit) {
+        render_description_modal(frame, app, frame.area());
     }
 }
 
@@ -254,13 +257,17 @@ fn render_task_row(
         _ => String::new(),
     };
 
+    let has_notes = task.notes.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let notes_badge = if has_notes { " ≡" } else { "" };
+
     let left_len = 1
         + indent.chars().count()
         + arrow.chars().count()
         + checkbox.chars().count()
         + priority.chars().count()
         + breadcrumb.chars().count()
-        + title.chars().count();
+        + title.chars().count()
+        + notes_badge.chars().count();
     let due_len = if due_str.is_empty() {
         0
     } else {
@@ -294,6 +301,9 @@ fn render_task_row(
         ));
     }
     spans.push(Span::styled(title.to_string(), title_style));
+    if has_notes {
+        spans.push(Span::styled(notes_badge, Style::default().fg(Color::Cyan)));
+    }
 
     if !due_str.is_empty() {
         spans.push(Span::raw(" ".repeat(pad)));
@@ -430,6 +440,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         Line::from(" h / l, Left / Right Collapse / expand or switch pane"),
         Line::from(" Tab                 Switch pane"),
         Line::from(" Space               Toggle completed"),
+        Line::from(" Enter               Open task description (Markdown)"),
         Line::from(" a / A               Add sibling / nested subtask"),
         Line::from(" r / dd / u          Rename / Delete / Undo"),
         Line::from(" J / K               Move item down / up"),
@@ -445,6 +456,115 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         .border_style(Style::default().fg(FOCUSED_BORDER));
 
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+fn render_description_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(modal) = &app.description_modal else {
+        return;
+    };
+
+    let popup = centered_rect(76, 76, area);
+    frame.render_widget(Clear, popup);
+
+    let is_edit = app.mode == Mode::DescriptionEdit;
+    let border_color = if is_edit {
+        Color::Green
+    } else {
+        FOCUSED_BORDER
+    };
+    let mode_label = if is_edit { " [Edit] " } else { "" };
+    let title = format!(" {}{} ", modal.task_title, mode_label);
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.height < 2 || inner.width < 4 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+
+    if is_edit {
+        render_description_editor(frame, modal, chunks[0]);
+        let footer = Paragraph::new(Line::from(Span::styled(
+            " Ctrl+S: сохранить | Esc: отмена",
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(footer, chunks[1]);
+    } else {
+        render_description_view(frame, modal, chunks[0]);
+        let footer = Paragraph::new(Line::from(Span::styled(
+            " e/i: редактировать | j/k: скролл | Esc/q: закрыть",
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(footer, chunks[1]);
+    }
+}
+
+fn render_description_view(frame: &mut Frame, modal: &DescriptionModalState, area: Rect) {
+    let content = modal.prev_notes.as_deref().filter(|s| !s.trim().is_empty());
+
+    let Some(md) = content else {
+        let placeholder = Paragraph::new(Line::from(Span::styled(
+            " Нет описания. Нажмите e или i для редактирования.",
+            Style::default().fg(Color::DarkGray),
+        )))
+        .wrap(Wrap { trim: false });
+        frame.render_widget(placeholder, area);
+        return;
+    };
+
+    let lines = render_markdown(md);
+    let max_scroll = lines.len().saturating_sub(area.height as usize) as u16;
+    let scroll = modal.scroll_offset.min(max_scroll);
+
+    let paragraph = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
+    frame.render_widget(paragraph, area);
+}
+
+fn render_description_editor(frame: &mut Frame, modal: &DescriptionModalState, area: Rect) {
+    let lines = modal.editor.lines();
+    let (cursor_row, cursor_col) = modal.editor.cursor();
+    let height = area.height as usize;
+    let scroll_top = if cursor_row >= height {
+        cursor_row + 1 - height
+    } else {
+        0
+    };
+
+    let visible_lines: Vec<Line<'static>> = lines
+        .iter()
+        .enumerate()
+        .skip(scroll_top)
+        .take(height)
+        .map(|(idx, line)| {
+            if idx == cursor_row {
+                let byte_idx = line
+                    .char_indices()
+                    .nth(cursor_col)
+                    .map(|(i, _)| i)
+                    .unwrap_or(line.len());
+                let mut rendered = String::with_capacity(line.len() + '▏'.len_utf8());
+                rendered.push_str(&line[..byte_idx]);
+                rendered.push('▏');
+                rendered.push_str(&line[byte_idx..]);
+                Line::from(rendered)
+            } else {
+                Line::from(line.clone())
+            }
+        })
+        .collect();
+
+    frame.render_widget(Paragraph::new(visible_lines), area);
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -652,5 +772,60 @@ mod tests {
         let text = buffer_text(&terminal);
         assert!(text.contains("SEARCH"));
         assert!(text.contains("/A▏"));
+    }
+
+    #[test]
+    fn task_with_notes_shows_indicator_and_description_modal_renders_markdown_and_editor() {
+        let db = Database::open_in_memory().unwrap();
+        db.init_schema_and_seed().unwrap();
+        let mut app = App::new(db).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        // Add task
+        app.handle_key(key(KeyCode::Char('a'))).unwrap();
+        for ch in "Задача с описанием".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).unwrap();
+        }
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+
+        // Empty description placeholder
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let empty_view = buffer_text(&terminal);
+        assert!(empty_view.contains("Нет описания"));
+        assert!(empty_view.contains("e/i"));
+
+        // Switch to editor, type markdown, save with Ctrl+S
+        app.handle_key(key(KeyCode::Char('e'))).unwrap();
+        for ch in "# Заголовок".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).unwrap();
+        }
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        for ch in "- [ ] шаг".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).unwrap();
+        }
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let edit_text = buffer_text(&terminal);
+        assert!(edit_text.contains("EDIT NOTES"));
+        assert!(edit_text.contains("Ctrl+S"));
+        assert!(edit_text.contains("- [ ] шаг▏"));
+
+        app.handle_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('s'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ))
+        .unwrap();
+
+        // Task list now shows '≡' indicator
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let list_text = buffer_text(&terminal);
+        assert!(list_text.contains("≡"));
+
+        // Reopen modal in view mode and check rendered markdown
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let md_view = buffer_text(&terminal);
+        assert!(md_view.contains("Заголовок"));
+        assert!(md_view.contains("☐ шаг"));
     }
 }
