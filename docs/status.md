@@ -12,12 +12,13 @@ MVP (`docs/plans/2026-12-09-tasktui-mvp.md`) реализован полност
 - Markdown-описание задач (`tasks.notes`), модальное окно просмотра/редактирования по `Enter`, многострочный `MultiLineBuffer` и индикатор `≡` в списке задач (ветка `feat/task-description`) — `src/markdown.rs`, `src/input.rs`, `src/ui.rs`, `src/app.rs`
 - Двусторонняя синхронизация с Google Calendar (`gcal.json`, OAuth2 Desktop flow, CLI `voyage-doit gcal ...`, фоновый поллинг раз в 60 сек, хоткей `S` в TUI) в ветке `feat/gcal-sync` — `src/gcal/*`, `src/db.rs`, `src/app.rs`, `src/ui.rs`, `src/main.rs`
 - Поддержка повторяющихся событий Google Calendar (горизонт `timeMax` +365 дней, один ближайший экземпляр на `recurringEventId`, подтягивание следующего экземпляра после `done` через `list_instances`, индикатор `↻` в UI и `voyage-doit gcal resync`) в ветке `feat/gcal-recurring`
+- Гибкий Daily-воркспейс (`Today` + `Overdue` с группировкой по воркспейсам, создание по `A`, настройки по `c`, удаление/пересоздание) и выбор целевого воркспейса для Google Calendar (хоткей `C` в TUI с индикатором `[G]`, CLI `voyage-doit gcal set-workspace <name>`) в ветке `feat/daily-workspace-gcal-target`
 
 ## Проверки (после последнего изменения кода)
 
 - `cargo fmt --check` — пройдено
 - `cargo clippy --offline --all-targets -- -D warnings` — пройдено без предупреждений
-- `cargo test --offline` — 60/60 тестов пройдены
+- `cargo test --offline` — 67/67 тестов пройдены
 - `cargo build --release --offline` — пройдено
 
 ## Окружение и незавершённое
