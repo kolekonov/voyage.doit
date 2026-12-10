@@ -6,16 +6,23 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
-use crate::models::{NewTask, Priority, Task, Workspace};
+use crate::models::{DailyConfig, NewTask, Priority, Task, Workspace, WorkspaceKind};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     position INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'regular',
+    config_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     deleted_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -103,16 +110,71 @@ impl Database {
         self.conn
             .execute_batch(SCHEMA_SQL)
             .context("failed to create SQLite schema")?;
+        self.ensure_workspaces_columns()?;
         self.ensure_tasks_columns()?;
 
-        let active_count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM workspaces WHERE deleted_at IS NULL",
+        let active_regular_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM workspaces WHERE deleted_at IS NULL AND kind = 'regular'",
             [],
             |row| row.get(0),
         )?;
 
-        if active_count == 0 {
+        if active_regular_count == 0 {
             self.create_workspace("Inbox", 0)?;
+        }
+
+        let daily_seeded: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'daily_seeded'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if daily_seeded.is_none() {
+            let max_pos: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(position), -1) FROM workspaces WHERE deleted_at IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            self.create_workspace_with_kind(
+                "Daily",
+                max_pos + 1,
+                WorkspaceKind::Daily,
+                Some(&DailyConfig::default()),
+            )?;
+            self.conn.execute(
+                "INSERT INTO app_meta (key, value) VALUES ('daily_seeded', '1')",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ensure_workspaces_columns(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(workspaces)")?;
+        let mut has_kind = false;
+        let mut has_config_json = false;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            match col?.as_str() {
+                "kind" => has_kind = true,
+                "config_json" => has_config_json = true,
+                _ => {}
+            }
+        }
+        if !has_kind {
+            self.conn
+                .execute(
+                    "ALTER TABLE workspaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'regular'",
+                    [],
+                )
+                .context("failed to add workspaces.kind column")?;
+        }
+        if !has_config_json {
+            self.conn
+                .execute("ALTER TABLE workspaces ADD COLUMN config_json TEXT", [])
+                .context("failed to add workspaces.config_json column")?;
         }
         Ok(())
     }
@@ -164,7 +226,7 @@ impl Database {
 
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, position, created_at, updated_at, deleted_at \
+            "SELECT id, name, position, kind, config_json, created_at, updated_at, deleted_at \
              FROM workspaces WHERE deleted_at IS NULL \
              ORDER BY position ASC, created_at ASC",
         )?;
@@ -177,21 +239,55 @@ impl Database {
     }
 
     pub fn create_workspace(&self, name: &str, position: i64) -> Result<Workspace> {
+        self.create_workspace_with_kind(name, position, WorkspaceKind::Regular, None)
+    }
+
+    pub fn create_workspace_with_kind(
+        &self,
+        name: &str,
+        position: i64,
+        kind: WorkspaceKind,
+        config: Option<&DailyConfig>,
+    ) -> Result<Workspace> {
         let id = Uuid::new_v4().to_string();
         let now = now_rfc3339();
+        let effective_config = match (kind, config) {
+            (WorkspaceKind::Daily, Some(cfg)) => Some(cfg.clone()),
+            (WorkspaceKind::Daily, None) => Some(DailyConfig::default()),
+            (WorkspaceKind::Regular, _) => None,
+        };
+        let config_json = effective_config
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .context("failed to serialize daily workspace config")?;
+
         self.conn.execute(
-            "INSERT INTO workspaces (id, name, position, created_at, updated_at, deleted_at) \
-             VALUES (?1, ?2, ?3, ?4, ?4, NULL)",
-            params![id, name, position, now],
+            "INSERT INTO workspaces (id, name, position, kind, config_json, created_at, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, NULL)",
+            params![id, name, position, kind.as_str(), config_json, now],
         )?;
         Ok(Workspace {
             id,
             name: name.to_string(),
             position,
+            kind,
+            config: effective_config,
             created_at: now.clone(),
             updated_at: now,
             deleted_at: None,
         })
+    }
+
+    pub fn update_workspace_config(&self, id: &str, config: &DailyConfig) -> Result<()> {
+        let now = now_rfc3339();
+        let config_json =
+            serde_json::to_string(config).context("failed to serialize daily workspace config")?;
+        self.conn.execute(
+            "UPDATE workspaces SET config_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![config_json, now, id],
+        )?;
+        Ok(())
     }
 
     pub fn rename_workspace(&self, id: &str, name: &str) -> Result<()> {
@@ -728,13 +824,27 @@ fn swap_positions_in_table(conn: &Connection, table: &str, id_a: &str, id_b: &st
 }
 
 fn row_to_workspace(row: &Row<'_>) -> rusqlite::Result<Workspace> {
+    let kind_raw: String = row.get(3)?;
+    let kind = WorkspaceKind::from_str(&kind_raw);
+    let config_raw: Option<String> = row.get(4)?;
+    let config = match kind {
+        WorkspaceKind::Daily => Some(
+            config_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<DailyConfig>(s).ok())
+                .unwrap_or_default(),
+        ),
+        WorkspaceKind::Regular => None,
+    };
     Ok(Workspace {
         id: row.get(0)?,
         name: row.get(1)?,
         position: row.get(2)?,
-        created_at: row.get(3)?,
-        updated_at: row.get(4)?,
-        deleted_at: row.get(5)?,
+        kind,
+        config,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        deleted_at: row.get(7)?,
     })
 }
 
@@ -766,17 +876,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn init_seeds_default_inbox_without_duplicates() {
+    fn init_seeds_default_inbox_and_daily_without_duplicates() {
         let db = Database::open_in_memory().expect("open in-memory db");
         let workspaces = db.list_workspaces().expect("list workspaces");
-        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces.len(), 2);
         assert_eq!(workspaces[0].name, "Inbox");
+        assert_eq!(workspaces[0].kind, WorkspaceKind::Regular);
         assert_eq!(workspaces[0].position, 0);
         assert!(!workspaces[0].id.is_empty());
+        assert_eq!(workspaces[1].name, "Daily");
+        assert_eq!(workspaces[1].kind, WorkspaceKind::Daily);
+        assert_eq!(workspaces[1].config, Some(DailyConfig::default()));
 
         db.init_schema_and_seed().expect("re-init");
         let workspaces_after = db.list_workspaces().expect("list workspaces");
-        assert_eq!(workspaces_after.len(), 1);
+        assert_eq!(workspaces_after.len(), 2);
+    }
+
+    #[test]
+    fn deleted_daily_workspace_is_not_reseeded_and_config_persists() {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let workspaces = db.list_workspaces().unwrap();
+        let inbox = workspaces[0].clone();
+        let daily = workspaces[1].clone();
+
+        let updated_cfg = DailyConfig {
+            include_overdue: false,
+            show_completed: true,
+            excluded_workspace_ids: vec![inbox.id.clone()],
+            default_workspace_id: Some(inbox.id.clone()),
+        };
+        db.update_workspace_config(&daily.id, &updated_cfg).unwrap();
+        let reloaded = db
+            .list_workspaces()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.id == daily.id)
+            .unwrap();
+        assert_eq!(reloaded.config.as_ref(), Some(&updated_cfg));
+
+        db.soft_delete_workspace(&daily.id).unwrap();
+        db.init_schema_and_seed().unwrap();
+        let after_reinit = db.list_workspaces().unwrap();
+        assert_eq!(after_reinit.len(), 1);
+        assert_eq!(after_reinit[0].id, inbox.id);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use chrono::NaiveDate;
 
-use crate::models::{FilterMode, SortMode, Task};
+use crate::models::{DailyConfig, FilterMode, SortMode, Task, Workspace, WorkspaceKind};
 
 /// A task flattened for TUI list rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +11,14 @@ pub struct FlatTaskItem {
     pub depth: usize,
     pub has_children: bool,
     pub parent_breadcrumb: Option<String>,
+}
+
+/// Visual row in the Daily workspace view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DailyRow {
+    SectionHeader(&'static str),
+    WorkspaceHeader(String),
+    Task(usize),
 }
 
 /// Builds the list of visible tasks, switching to flat view when filter/sort/search is active.
@@ -111,6 +119,20 @@ fn build_flat_items(
         })
         .collect();
 
+    sort_task_refs(&mut matched, sort);
+
+    matched
+        .into_iter()
+        .map(|task| FlatTaskItem {
+            parent_breadcrumb: flat_parent_breadcrumb(task, &by_id),
+            task: task.clone(),
+            depth: 0,
+            has_children: false,
+        })
+        .collect()
+}
+
+fn sort_task_refs(matched: &mut [&Task], sort: SortMode) {
     match sort {
         SortMode::Manual => matched.sort_by(|a, b| {
             a.position
@@ -124,16 +146,155 @@ fn build_flat_items(
                 .then_with(|| a.position.cmp(&b.position))
         }),
     }
+}
 
-    matched
-        .into_iter()
-        .map(|task| FlatTaskItem {
-            parent_breadcrumb: flat_parent_breadcrumb(task, &by_id),
-            task: task.clone(),
-            depth: 0,
-            has_children: false,
+/// Builds flattened tasks and grouped rows (`Today` then `Overdue`, grouped by workspace)
+/// for a Daily smart workspace.
+pub fn build_daily_view(
+    tasks: &[Task],
+    workspaces: &[Workspace],
+    config: &DailyConfig,
+    sort: SortMode,
+    search_query: &str,
+    today: NaiveDate,
+) -> (Vec<FlatTaskItem>, Vec<DailyRow>) {
+    let query_lower = search_query.trim().to_lowercase();
+    let today_str = today.format("%Y-%m-%d").to_string();
+    let by_id: HashMap<&str, &Task> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+
+    let included_workspaces: Vec<&Workspace> = workspaces
+        .iter()
+        .filter(|w| {
+            w.kind == WorkspaceKind::Regular && !config.excluded_workspace_ids.contains(&w.id)
         })
-        .collect()
+        .collect();
+
+    let mut items = Vec::new();
+    let mut rows = Vec::new();
+
+    append_daily_section(
+        "Today",
+        &included_workspaces,
+        tasks,
+        &by_id,
+        sort,
+        &query_lower,
+        |t| {
+            (config.show_completed || !t.is_completed)
+                && t.due_date.as_deref() == Some(today_str.as_str())
+        },
+        &mut items,
+        &mut rows,
+    );
+
+    if config.include_overdue {
+        append_daily_section(
+            "Overdue",
+            &included_workspaces,
+            tasks,
+            &by_id,
+            sort,
+            &query_lower,
+            |t| {
+                !t.is_completed
+                    && t.due_date
+                        .as_deref()
+                        .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+                        .is_some_and(|d| d < today)
+            },
+            &mut items,
+            &mut rows,
+        );
+    }
+
+    (items, rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_daily_section<F>(
+    section_title: &'static str,
+    workspaces: &[&Workspace],
+    tasks: &[Task],
+    by_id: &HashMap<&str, &Task>,
+    sort: SortMode,
+    query_lower: &str,
+    predicate: F,
+    items: &mut Vec<FlatTaskItem>,
+    rows: &mut Vec<DailyRow>,
+) where
+    F: Fn(&Task) -> bool,
+{
+    let mut section_started = false;
+    for ws in workspaces {
+        let mut group: Vec<&Task> = tasks
+            .iter()
+            .filter(|t| {
+                t.workspace_id == ws.id
+                    && predicate(t)
+                    && (query_lower.is_empty()
+                        || t.title.to_lowercase().contains(query_lower)
+                        || t.notes
+                            .as_deref()
+                            .is_some_and(|n| n.to_lowercase().contains(query_lower)))
+            })
+            .collect();
+
+        if group.is_empty() {
+            continue;
+        }
+
+        sort_task_refs(&mut group, sort);
+
+        if !section_started {
+            rows.push(DailyRow::SectionHeader(section_title));
+            section_started = true;
+        }
+        rows.push(DailyRow::WorkspaceHeader(ws.name.clone()));
+        for task in group {
+            let idx = items.len();
+            items.push(FlatTaskItem {
+                parent_breadcrumb: flat_parent_breadcrumb(task, by_id),
+                task: task.clone(),
+                depth: 0,
+                has_children: false,
+            });
+            rows.push(DailyRow::Task(idx));
+        }
+    }
+}
+
+/// Counts incomplete tasks matching a Daily workspace's configuration.
+pub fn daily_workspace_active_count(
+    tasks: &[Task],
+    workspaces: &[Workspace],
+    config: &DailyConfig,
+    today: NaiveDate,
+) -> usize {
+    let today_str = today.format("%Y-%m-%d").to_string();
+    tasks
+        .iter()
+        .filter(|t| {
+            if t.is_completed {
+                return false;
+            }
+            let ws_included = workspaces.iter().any(|w| {
+                w.id == t.workspace_id
+                    && w.kind == WorkspaceKind::Regular
+                    && !config.excluded_workspace_ids.contains(&w.id)
+            });
+            if !ws_included {
+                return false;
+            }
+            if t.due_date.as_deref() == Some(today_str.as_str()) {
+                return true;
+            }
+            config.include_overdue
+                && t.due_date
+                    .as_deref()
+                    .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+                    .is_some_and(|d| d < today)
+        })
+        .count()
 }
 
 fn due_sort_key(t: &Task) -> (bool, &str, &str, i64) {
@@ -377,5 +538,92 @@ mod tests {
             selected_task_breadcrumb("Inbox", &all[..2], "2"),
             "Inbox / Root / Child"
         );
+    }
+
+    #[test]
+    fn build_daily_view_groups_today_then_overdue_and_respects_config() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let ws_inbox = Workspace {
+            id: "ws-1".into(),
+            name: "Inbox".into(),
+            position: 0,
+            kind: WorkspaceKind::Regular,
+            config: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            deleted_at: None,
+        };
+        let ws_work = Workspace {
+            id: "ws-2".into(),
+            name: "Work".into(),
+            position: 1,
+            kind: WorkspaceKind::Regular,
+            config: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            deleted_at: None,
+        };
+        let ws_daily = Workspace {
+            id: "ws-d".into(),
+            name: "Daily".into(),
+            position: 2,
+            kind: WorkspaceKind::Daily,
+            config: Some(DailyConfig::default()),
+            created_at: String::new(),
+            updated_at: String::new(),
+            deleted_at: None,
+        };
+
+        let mut t_today_inbox = make_task("1", None, "Today inbox", 0);
+        t_today_inbox.due_date = Some("2026-12-10".into());
+
+        let mut t_overdue_work = make_task("2", None, "Overdue work", 0);
+        t_overdue_work.workspace_id = "ws-2".into();
+        t_overdue_work.due_date = Some("2026-12-08".into());
+
+        let mut t_future = make_task("3", None, "Future", 1);
+        t_future.due_date = Some("2026-12-12".into());
+
+        let tasks = vec![t_today_inbox, t_overdue_work, t_future];
+        let workspaces = vec![ws_inbox, ws_work, ws_daily];
+
+        let (items, rows) = build_daily_view(
+            &tasks,
+            &workspaces,
+            &DailyConfig::default(),
+            SortMode::Manual,
+            "",
+            today,
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].task.title, "Today inbox");
+        assert_eq!(items[1].task.title, "Overdue work");
+        assert_eq!(
+            rows,
+            vec![
+                DailyRow::SectionHeader("Today"),
+                DailyRow::WorkspaceHeader("Inbox".into()),
+                DailyRow::Task(0),
+                DailyRow::SectionHeader("Overdue"),
+                DailyRow::WorkspaceHeader("Work".into()),
+                DailyRow::Task(1),
+            ]
+        );
+
+        let no_overdue_cfg = DailyConfig {
+            include_overdue: false,
+            excluded_workspace_ids: vec!["ws-1".into()],
+            ..Default::default()
+        };
+        let (items2, rows2) = build_daily_view(
+            &tasks,
+            &workspaces,
+            &no_overdue_cfg,
+            SortMode::Manual,
+            "",
+            today,
+        );
+        assert!(items2.is_empty());
+        assert!(rows2.is_empty());
     }
 }

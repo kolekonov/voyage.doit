@@ -13,6 +13,7 @@ use crate::gcal::auth::{
 use crate::gcal::client::HttpCalendarClient;
 use crate::gcal::config::GcalConfig;
 use crate::gcal::sync::sync_once;
+use crate::models::WorkspaceKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
@@ -31,6 +32,9 @@ pub enum GcalSubcommand {
     Status,
     Sync,
     Resync,
+    SetWorkspace {
+        name: String,
+    },
     Enable,
     Disable,
     Logout,
@@ -62,6 +66,13 @@ fn parse_gcal_args(args: &[String]) -> Result<GcalSubcommand> {
         "status" => Ok(GcalSubcommand::Status),
         "sync" => Ok(GcalSubcommand::Sync),
         "resync" => Ok(GcalSubcommand::Resync),
+        "set-workspace" => {
+            let name = args
+                .get(1)
+                .context("set-workspace требует имя workspace")?
+                .clone();
+            Ok(GcalSubcommand::SetWorkspace { name })
+        }
         "enable" => Ok(GcalSubcommand::Enable),
         "disable" => Ok(GcalSubcommand::Disable),
         "logout" => Ok(GcalSubcommand::Logout),
@@ -123,6 +134,7 @@ pub fn print_gcal_help() {
          voyage-doit gcal status    Статус синхронизации\n  \
          voyage-doit gcal sync      Одноразовая синхронизация\n  \
          voyage-doit gcal resync    Очистить GCal-задачи и пересинхронизировать\n  \
+         voyage-doit gcal set-workspace <name>  Выбрать workspace для событий календаря\n  \
          voyage-doit gcal enable    Включить фоновую синхронизацию\n  \
          voyage-doit gcal disable   Приостановить фоновую синхронизацию\n  \
          voyage-doit gcal logout    Удалить сохранённые токены"
@@ -147,6 +159,7 @@ pub fn execute_gcal_command(cmd: GcalSubcommand) -> Result<()> {
         GcalSubcommand::Logout => cmd_logout(&cfg_path),
         GcalSubcommand::Sync => cmd_sync(&cfg_path),
         GcalSubcommand::Resync => cmd_resync(&cfg_path),
+        GcalSubcommand::SetWorkspace { name } => cmd_set_workspace(&cfg_path, &name),
     }
 }
 
@@ -180,8 +193,8 @@ fn cmd_setup(
         let ws = db
             .list_workspaces()?
             .into_iter()
-            .find(|w| w.name.eq_ignore_ascii_case(&name))
-            .with_context(|| format!("workspace '{name}' не найден"))?;
+            .find(|w| w.kind == WorkspaceKind::Regular && w.name.eq_ignore_ascii_case(&name))
+            .with_context(|| format!("обычный workspace '{name}' не найден"))?;
         Some(ws.id)
     } else {
         None
@@ -225,12 +238,19 @@ fn cmd_status(cfg_path: &std::path::Path) -> Result<()> {
         }
     );
     println!("Календарь: {}", cfg.calendar_id);
-    println!(
-        "Workspace ID: {}",
-        cfg.workspace_id
-            .as_deref()
-            .unwrap_or("Inbox (по умолчанию)")
-    );
+    let ws_display = match cfg.workspace_id.as_deref() {
+        Some(id) => {
+            let name = Database::default_db_path()
+                .ok()
+                .and_then(|p| Database::open(&p).ok())
+                .and_then(|db| db.list_workspaces().ok())
+                .and_then(|list| list.into_iter().find(|w| w.id == id))
+                .map(|w| format!("{} ({id})", w.name));
+            name.unwrap_or_else(|| id.to_string())
+        }
+        None => "первый обычный workspace (по умолчанию)".to_string(),
+    };
+    println!("Workspace: {ws_display}");
     println!(
         "Последний синк: {}",
         cfg.last_sync_at.as_deref().unwrap_or("никогда")
@@ -301,6 +321,36 @@ fn cmd_resync(cfg_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn cmd_set_workspace(cfg_path: &std::path::Path, name: &str) -> Result<()> {
+    let db = Database::open(&Database::default_db_path()?)?;
+    let ws = cmd_set_workspace_with_db(cfg_path, &db, name)?;
+    println!("Целевой workspace для Google Calendar: {}", ws);
+    Ok(())
+}
+
+fn cmd_set_workspace_with_db(
+    cfg_path: &std::path::Path,
+    db: &Database,
+    name: &str,
+) -> Result<String> {
+    let mut cfg = GcalConfig::load_optional(cfg_path)?
+        .context("Google Calendar не настроен. Сначала выполните gcal setup")?;
+    let ws = db
+        .list_workspaces()?
+        .into_iter()
+        .find(|w| w.name.eq_ignore_ascii_case(name))
+        .with_context(|| format!("workspace '{name}' не найден"))?;
+    if ws.kind != WorkspaceKind::Regular {
+        bail!(
+            "workspace '{}' является Daily-воркспейсом; выберите обычный workspace",
+            ws.name
+        );
+    }
+    cfg.workspace_id = Some(ws.id);
+    cfg.save(cfg_path)?;
+    Ok(ws.name)
+}
+
 fn prompt_line(label: &str) -> Result<String> {
     print!("{label}");
     io::stdout().flush()?;
@@ -333,6 +383,12 @@ mod tests {
             CliCommand::Gcal(GcalSubcommand::Resync)
         );
         assert_eq!(
+            parse_args(["voyage-doit", "gcal", "set-workspace", "Work"]).unwrap(),
+            CliCommand::Gcal(GcalSubcommand::SetWorkspace {
+                name: "Work".into()
+            })
+        );
+        assert_eq!(
             parse_args(["voyage-doit", "gcal", "login"]).unwrap(),
             CliCommand::Gcal(GcalSubcommand::Setup {
                 credentials_path: None,
@@ -359,5 +415,25 @@ mod tests {
                 workspace_name: Some("Work".into()),
             })
         );
+    }
+
+    #[test]
+    fn set_workspace_updates_config_and_rejects_daily() {
+        let db = Database::open_in_memory().unwrap();
+        let work = db.create_workspace("Work", 2).unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "voyage_doit_cli_gcal_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        GcalConfig::default().save(&tmp).unwrap();
+
+        let err = cmd_set_workspace_with_db(&tmp, &db, "Daily").unwrap_err();
+        assert!(err.to_string().contains("Daily"));
+
+        let chosen = cmd_set_workspace_with_db(&tmp, &db, "work").unwrap();
+        assert_eq!(chosen, "Work");
+        let saved = GcalConfig::load_optional(&tmp).unwrap().unwrap();
+        assert_eq!(saved.workspace_id.as_deref(), Some(work.id.as_str()));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

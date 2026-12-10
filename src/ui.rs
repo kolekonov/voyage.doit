@@ -8,9 +8,10 @@ use ratatui::Frame;
 use crate::app::{App, DescriptionModalState, InlineTarget};
 use crate::date::{classify_due_date, DueStatus};
 use crate::markdown::render_markdown;
-use crate::models::{FocusPane, Mode, Priority};
+use crate::models::{FocusPane, Mode, Priority, WorkspaceKind};
 use crate::tree::{
-    selected_task_breadcrumb, workspace_active_count, workspace_completion_counts, FlatTaskItem,
+    daily_workspace_active_count, selected_task_breadcrumb, workspace_active_count,
+    workspace_completion_counts, DailyRow, FlatTaskItem,
 };
 
 const FOCUSED_BORDER: Color = Color::Rgb(122, 162, 247);
@@ -36,6 +37,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         render_help_modal(frame, frame.area());
     } else if matches!(app.mode, Mode::DescriptionView | Mode::DescriptionEdit) {
         render_description_modal(frame, app, frame.area());
+    } else if app.mode == Mode::DailyConfig {
+        render_daily_config_modal(frame, app, frame.area());
     }
 }
 
@@ -61,15 +64,31 @@ fn render_workspaces(frame: &mut Frame, app: &App, area: Rect) {
         .workspaces
         .iter()
         .map(|ws| {
-            let count = workspace_active_count(&app.all_active_tasks, &ws.id);
+            let count = if ws.kind == WorkspaceKind::Daily {
+                let cfg = ws.config.clone().unwrap_or_default();
+                daily_workspace_active_count(
+                    &app.all_active_tasks,
+                    &app.workspaces,
+                    &cfg,
+                    app.today,
+                )
+            } else {
+                workspace_active_count(&app.all_active_tasks, &ws.id)
+            };
             let count_str = count.to_string();
-            let display_name = match inline_edit.map(|e| (&e.target, &e.buffer)) {
+            let base_name = match inline_edit.map(|e| (&e.target, &e.buffer)) {
                 Some((InlineTarget::RenameWorkspace { workspace_id, .. }, buf))
                     if workspace_id == &ws.id =>
                 {
                     buf.render_with_cursor('▏')
                 }
                 _ => ws.name.clone(),
+            };
+            let is_gcal_target = app.gcal_target_workspace_id.as_deref() == Some(ws.id.as_str());
+            let display_name = match (ws.kind, is_gcal_target) {
+                (WorkspaceKind::Daily, _) => format!("◈ {base_name}"),
+                (WorkspaceKind::Regular, true) => format!("{base_name} [G]"),
+                (WorkspaceKind::Regular, false) => base_name,
             };
             let left = format!(" {display_name}");
             let pad = inner_width.saturating_sub(left.chars().count() + count_str.len() + 1);
@@ -92,9 +111,17 @@ fn render_workspaces(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     if let Some(edit) = inline_edit {
-        if matches!(edit.target, InlineTarget::CreateWorkspace) {
+        if matches!(
+            edit.target,
+            InlineTarget::CreateWorkspace | InlineTarget::CreateDailyWorkspace
+        ) {
+            let prefix = if matches!(edit.target, InlineTarget::CreateDailyWorkspace) {
+                "◈ "
+            } else {
+                ""
+            };
             let line = Line::from(Span::raw(format!(
-                " {}",
+                " {prefix}{}",
                 edit.buffer.render_with_cursor('▏')
             )));
             items.push(ListItem::new(line));
@@ -154,26 +181,76 @@ fn render_tasks(frame: &mut Frame, app: &App, area: Rect) {
         .as_ref()
         .filter(|_| app.mode == Mode::InlineInput);
 
-    let mut items: Vec<ListItem> = app
-        .visible_tasks
-        .iter()
-        .map(|item| {
-            let title_override = match inline_edit.map(|e| (&e.target, &e.buffer)) {
-                Some((InlineTarget::RenameTask { task_id, .. }, buf))
-                    if task_id == &item.task.id =>
-                {
-                    Some(buf.render_with_cursor('▏'))
-                }
-                _ => None,
-            };
-            render_task_row(item, inner_width, app.today, title_override.as_deref())
-        })
-        .collect();
+    let is_daily = app
+        .current_workspace()
+        .is_some_and(|w| w.kind == WorkspaceKind::Daily);
 
-    let mut selected_idx = if app.visible_tasks.is_empty() {
-        None
+    let (mut items, mut selected_idx) = if is_daily {
+        let mut rows = Vec::new();
+        let mut selected_visual = None;
+        for row in &app.daily_rows {
+            match row {
+                DailyRow::SectionHeader(title) => {
+                    rows.push(ListItem::new(Line::from(Span::styled(
+                        format!(" ── {title} ──"),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ))));
+                }
+                DailyRow::WorkspaceHeader(name) => {
+                    rows.push(ListItem::new(Line::from(Span::styled(
+                        format!("  ▸ {name}"),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ))));
+                }
+                DailyRow::Task(idx) => {
+                    if *idx == app.selected_task_idx {
+                        selected_visual = Some(rows.len());
+                    }
+                    let item = &app.visible_tasks[*idx];
+                    let title_override = match inline_edit.map(|e| (&e.target, &e.buffer)) {
+                        Some((InlineTarget::RenameTask { task_id, .. }, buf))
+                            if task_id == &item.task.id =>
+                        {
+                            Some(buf.render_with_cursor('▏'))
+                        }
+                        _ => None,
+                    };
+                    rows.push(render_task_row(
+                        item,
+                        inner_width,
+                        app.today,
+                        title_override.as_deref(),
+                    ));
+                }
+            }
+        }
+        (rows, selected_visual)
     } else {
-        Some(app.selected_task_idx)
+        let list_items: Vec<ListItem> = app
+            .visible_tasks
+            .iter()
+            .map(|item| {
+                let title_override = match inline_edit.map(|e| (&e.target, &e.buffer)) {
+                    Some((InlineTarget::RenameTask { task_id, .. }, buf))
+                        if task_id == &item.task.id =>
+                    {
+                        Some(buf.render_with_cursor('▏'))
+                    }
+                    _ => None,
+                };
+                render_task_row(item, inner_width, app.today, title_override.as_deref())
+            })
+            .collect();
+        let sel = if app.visible_tasks.is_empty() {
+            None
+        } else {
+            Some(app.selected_task_idx)
+        };
+        (list_items, sel)
     };
 
     if let Some(edit) = inline_edit {
@@ -183,10 +260,14 @@ fn render_tasks(frame: &mut Frame, app: &App, area: Rect) {
                 after_visible_idx,
                 ..
             } => {
-                let insert_idx = after_visible_idx
-                    .map(|i| i + 1)
-                    .unwrap_or(0)
-                    .min(items.len());
+                let insert_idx = if is_daily {
+                    items.len()
+                } else {
+                    after_visible_idx
+                        .map(|i| i + 1)
+                        .unwrap_or(0)
+                        .min(items.len())
+                };
                 items.insert(
                     insert_idx,
                     render_inline_new_task_row(*depth, &edit.buffer.render_with_cursor('▏')),
@@ -198,7 +279,11 @@ fn render_tasks(frame: &mut Frame, app: &App, area: Rect) {
                 after_visible_idx,
                 ..
             } => {
-                let insert_idx = (after_visible_idx + 1).min(items.len());
+                let insert_idx = if is_daily {
+                    selected_idx.map(|i| i + 1).unwrap_or(items.len())
+                } else {
+                    (after_visible_idx + 1).min(items.len())
+                };
                 items.insert(
                     insert_idx,
                     render_inline_new_task_row(*depth, &edit.buffer.render_with_cursor('▏')),
@@ -343,6 +428,7 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         Mode::Help => (" HELP ", Color::Cyan),
         Mode::DescriptionView => (" NOTES ", Color::Cyan),
         Mode::DescriptionEdit => (" EDIT NOTES ", Color::Green),
+        Mode::DailyConfig => (" DAILY CFG ", Color::Cyan),
     };
 
     let (center_spans, center_len): (Vec<Span>, usize) = match app.mode {
@@ -455,7 +541,9 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         Line::from(" Tab                 Switch pane"),
         Line::from(" Space               Toggle completed"),
         Line::from(" Enter               Open task description (Markdown)"),
-        Line::from(" a / A               Add sibling / nested subtask"),
+        Line::from(" a / A               Add item / Daily ws (in Workspaces) or subtask"),
+        Line::from(" c                   Configure Daily workspace (in Workspaces)"),
+        Line::from(" C                   Set Google Calendar target workspace (in Workspaces)"),
         Line::from(" r / dd / u          Rename / Delete / Undo"),
         Line::from(" J / K               Move item down / up"),
         Line::from(" t / p               Due date / Cycle priority"),
@@ -471,6 +559,76 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         .border_style(Style::default().fg(FOCUSED_BORDER));
 
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+fn render_daily_config_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(modal) = &app.daily_config_modal else {
+        return;
+    };
+
+    let popup = centered_rect(64, 70, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(format!(
+            " Daily Config: {} (Space/Enter: toggle, Esc: close) ",
+            modal.workspace_name
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(FOCUSED_BORDER));
+
+    let regular_workspaces: Vec<_> = app
+        .workspaces
+        .iter()
+        .filter(|w| w.kind == WorkspaceKind::Regular)
+        .collect();
+
+    let default_ws_name = modal
+        .config
+        .default_workspace_id
+        .as_deref()
+        .and_then(|id| regular_workspaces.iter().find(|w| w.id == id))
+        .map(|w| w.name.as_str())
+        .unwrap_or("Auto (first regular)");
+
+    let mut rows: Vec<ListItem> = vec![
+        ListItem::new(Line::from(format!(
+            " Include overdue:   {}",
+            if modal.config.include_overdue {
+                "Yes"
+            } else {
+                "No"
+            }
+        ))),
+        ListItem::new(Line::from(format!(
+            " Show completed:    {}",
+            if modal.config.show_completed {
+                "Yes"
+            } else {
+                "No"
+            }
+        ))),
+        ListItem::new(Line::from(format!(" Default workspace: {default_ws_name}"))),
+    ];
+
+    for ws in regular_workspaces {
+        let included = !modal.config.excluded_workspace_ids.contains(&ws.id);
+        let mark = if included { "[x]" } else { "[ ]" };
+        rows.push(ListItem::new(Line::from(format!(
+            " {mark} Include workspace: {}",
+            ws.name
+        ))));
+    }
+
+    let mut state = ListState::default();
+    state.select(Some(modal.selected_row));
+
+    let list = List::new(rows).block(block).highlight_style(
+        Style::default()
+            .bg(SELECTED_BG)
+            .add_modifier(Modifier::BOLD),
+    );
+    frame.render_stateful_widget(list, popup, &mut state);
 }
 
 fn render_description_modal(frame: &mut Frame, app: &App, area: Rect) {
@@ -871,5 +1029,41 @@ mod tests {
         let text = buffer_text(&terminal);
         assert!(text.contains("День рождения"));
         assert!(text.contains('↻'));
+    }
+
+    #[test]
+    fn daily_workspace_renders_sections_and_config_modal() {
+        let db = Database::open_in_memory().unwrap();
+        let inbox = db.list_workspaces().unwrap()[0].clone();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let t = db
+            .create_task(&NewTask {
+                workspace_id: inbox.id.clone(),
+                parent_id: None,
+                title: "Сегодняшняя задача".into(),
+                position: 0,
+            })
+            .unwrap();
+        db.set_task_due(&t.id, Some("2026-12-10"), None).unwrap();
+
+        let mut app = App::new_with_today(db, today).unwrap();
+        app.handle_key(key(KeyCode::Tab)).unwrap();
+        app.handle_key(key(KeyCode::Char('j'))).unwrap();
+
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("◈ Daily"));
+        assert!(text.contains("── Today ──"));
+        assert!(text.contains("▸ Inbox"));
+        assert!(text.contains("Сегодняшняя задача"));
+
+        app.handle_key(key(KeyCode::Char('c'))).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let modal_text = buffer_text(&terminal);
+        assert!(modal_text.contains("Daily Config: Daily"));
+        assert!(modal_text.contains("Include overdue:"));
+        assert!(modal_text.contains("Default workspace:"));
     }
 }

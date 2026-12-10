@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc}
 use crate::db::Database;
 use crate::gcal::client::{CalendarApi, GCalDateTime, GCalEvent, ListEventsError};
 use crate::gcal::config::GcalConfig;
-use crate::models::Task;
+use crate::models::{Task, WorkspaceKind};
 
 const GCAL_SYNC_HORIZON_DAYS: i64 = 365;
 
@@ -325,18 +325,22 @@ pub fn sync_once(
     Ok(stats)
 }
 
-fn resolve_target_workspace_id(db: &Database, config: &GcalConfig) -> Result<String> {
-    let workspaces = db.list_workspaces()?;
+pub fn resolve_target_workspace_id(db: &Database, config: &GcalConfig) -> Result<String> {
+    let regular_workspaces: Vec<_> = db
+        .list_workspaces()?
+        .into_iter()
+        .filter(|w| w.kind == WorkspaceKind::Regular)
+        .collect();
     if let Some(configured) = config.workspace_id.as_deref() {
-        if workspaces.iter().any(|w| w.id == configured) {
+        if regular_workspaces.iter().any(|w| w.id == configured) {
             return Ok(configured.to_string());
         }
     }
-    workspaces
+    regular_workspaces
         .into_iter()
         .next()
         .map(|w| w.id)
-        .context("no active workspace found")
+        .context("no active regular workspace found")
 }
 
 fn sync_window_rfc3339() -> (String, String) {
@@ -1002,5 +1006,29 @@ mod tests {
         assert_eq!(stats.deleted, 1);
         assert!(api.deleted.borrow().is_empty());
         assert!(db.list_tasks_pending_gcal_delete().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolve_target_workspace_ignores_daily_workspaces() {
+        let db = Database::open_in_memory().unwrap();
+        let workspaces = db.list_workspaces().unwrap();
+        let regular = workspaces
+            .iter()
+            .find(|w| w.kind == WorkspaceKind::Regular)
+            .unwrap()
+            .clone();
+        let daily = workspaces
+            .iter()
+            .find(|w| w.kind == WorkspaceKind::Daily)
+            .unwrap()
+            .clone();
+
+        // Even if config points to a Daily workspace, fallback picks a Regular one.
+        let cfg = GcalConfig {
+            workspace_id: Some(daily.id.clone()),
+            ..Default::default()
+        };
+        let resolved = resolve_target_workspace_id(&db, &cfg).unwrap();
+        assert_eq!(resolved, regular.id);
     }
 }

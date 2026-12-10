@@ -35,7 +35,9 @@ fn main() -> Result<()> {
     let db_path = Database::default_db_path()?;
     let db = Database::open(&db_path)?;
     let mut app = App::new(db)?;
-    let sync_handle = spawn_sync_worker_if_enabled(db_path, GcalConfig::default_path()?)?;
+    let gcal_cfg_path = GcalConfig::default_path()?;
+    app.attach_gcal_config(gcal_cfg_path.clone())?;
+    let sync_handle = spawn_sync_worker_if_enabled(db_path, gcal_cfg_path)?;
     if let Some(handle) = &sync_handle {
         app.attach_sync_sender(handle.cmd_tx.clone());
     }

@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 /// Task priority level stored in SQLite as 0..=3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum Priority {
@@ -44,12 +46,60 @@ impl Priority {
     }
 }
 
+/// Kind of workspace: regular task container or aggregated daily view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    #[default]
+    Regular,
+    Daily,
+}
+
+impl WorkspaceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Daily => "daily",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Self {
+        match raw {
+            "daily" => Self::Daily,
+            _ => Self::Regular,
+        }
+    }
+}
+
+/// Configuration for a Daily smart workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DailyConfig {
+    pub include_overdue: bool,
+    pub show_completed: bool,
+    pub excluded_workspace_ids: Vec<String>,
+    pub default_workspace_id: Option<String>,
+}
+
+impl Default for DailyConfig {
+    fn default() -> Self {
+        Self {
+            include_overdue: true,
+            show_completed: false,
+            excluded_workspace_ids: Vec::new(),
+            default_workspace_id: None,
+        }
+    }
+}
+
 /// A top-level task workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
     pub id: String,
     pub name: String,
     pub position: i64,
+    pub kind: WorkspaceKind,
+    pub config: Option<DailyConfig>,
     pub created_at: String,
     pub updated_at: String,
     pub deleted_at: Option<String>,
@@ -98,6 +148,7 @@ pub enum Mode {
     Help,
     DescriptionView,
     DescriptionEdit,
+    DailyConfig,
 }
 
 /// Currently focused pane in the 2-pane layout.

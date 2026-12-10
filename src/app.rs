@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use anyhow::Result;
@@ -6,15 +7,20 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::date::parse_due_input;
 use crate::db::Database;
+use crate::gcal::config::GcalConfig;
+use crate::gcal::sync::resolve_target_workspace_id;
 use crate::gcal::worker::{SyncCommand, SyncEvent};
 use crate::input::{normalize_ru_char, MultiLineBuffer, TextBuffer};
-use crate::models::{FilterMode, FocusPane, Mode, NewTask, SortMode, Task, Workspace};
-use crate::tree::{build_visible_tasks, FlatTaskItem};
+use crate::models::{
+    DailyConfig, FilterMode, FocusPane, Mode, NewTask, SortMode, Task, Workspace, WorkspaceKind,
+};
+use crate::tree::{build_daily_view, build_visible_tasks, DailyRow, FlatTaskItem};
 use crate::undo::{UndoAction, UndoStack};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InlineTarget {
     CreateWorkspace,
+    CreateDailyWorkspace,
     RenameWorkspace {
         workspace_id: String,
         prev_name: String,
@@ -25,6 +31,7 @@ pub enum InlineTarget {
         insert_position: i64,
         depth: usize,
         after_visible_idx: Option<usize>,
+        due_date: Option<String>,
     },
     CreateChildTask {
         workspace_id: String,
@@ -62,6 +69,14 @@ pub struct DescriptionModalState {
     pub editor: MultiLineBuffer,
 }
 
+#[derive(Debug, Clone)]
+pub struct DailyConfigModalState {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub config: DailyConfig,
+    pub selected_row: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GcalStatus {
     #[default]
@@ -91,6 +106,7 @@ pub struct App {
     pub all_active_tasks: Vec<Task>,
     pub workspace_tasks: Vec<Task>,
     pub visible_tasks: Vec<FlatTaskItem>,
+    pub daily_rows: Vec<DailyRow>,
     pub selected_task_idx: usize,
     pub focus: FocusPane,
     pub mode: Mode,
@@ -106,10 +122,13 @@ pub struct App {
     pub inline_edit: Option<InlineEditState>,
     pub date_edit: Option<DateEditState>,
     pub description_modal: Option<DescriptionModalState>,
+    pub daily_config_modal: Option<DailyConfigModalState>,
     pub search_buffer: TextBuffer,
     pub prev_search_query: String,
     pub undo_stack: UndoStack,
     pub gcal_status: GcalStatus,
+    pub gcal_target_workspace_id: Option<String>,
+    gcal_config_path: Option<PathBuf>,
     sync_tx: Option<Sender<SyncCommand>>,
 }
 
@@ -126,6 +145,7 @@ impl App {
             all_active_tasks: Vec::new(),
             workspace_tasks: Vec::new(),
             visible_tasks: Vec::new(),
+            daily_rows: Vec::new(),
             selected_task_idx: 0,
             focus: FocusPane::Tasks,
             mode: Mode::Normal,
@@ -141,10 +161,13 @@ impl App {
             inline_edit: None,
             date_edit: None,
             description_modal: None,
+            daily_config_modal: None,
             search_buffer: TextBuffer::default(),
             prev_search_query: String::new(),
             undo_stack: UndoStack::default(),
             gcal_status: GcalStatus::Disabled,
+            gcal_target_workspace_id: None,
+            gcal_config_path: None,
             sync_tx: None,
         };
         app.reload()?;
@@ -154,6 +177,14 @@ impl App {
     pub fn attach_sync_sender(&mut self, tx: Sender<SyncCommand>) {
         self.sync_tx = Some(tx);
         self.gcal_status = GcalStatus::Idle;
+    }
+
+    pub fn attach_gcal_config(&mut self, path: PathBuf) -> Result<()> {
+        if let Some(cfg) = GcalConfig::load_optional(&path)? {
+            self.gcal_target_workspace_id = resolve_target_workspace_id(&self.db, &cfg).ok();
+        }
+        self.gcal_config_path = Some(path);
+        Ok(())
     }
 
     pub fn trigger_gcal_sync(&mut self) {
@@ -225,6 +256,28 @@ impl App {
     }
 
     pub fn rebuild_visible_tasks(&mut self) {
+        if let Some(ws) = self.current_workspace().cloned() {
+            if ws.kind == WorkspaceKind::Daily {
+                let config = ws.config.unwrap_or_default();
+                let (items, rows) = build_daily_view(
+                    &self.all_active_tasks,
+                    &self.workspaces,
+                    &config,
+                    self.sort,
+                    &self.search_query,
+                    self.today,
+                );
+                self.visible_tasks = items;
+                self.daily_rows = rows;
+                if self.visible_tasks.is_empty() {
+                    self.selected_task_idx = 0;
+                } else if self.selected_task_idx >= self.visible_tasks.len() {
+                    self.selected_task_idx = self.visible_tasks.len() - 1;
+                }
+                return;
+            }
+        }
+        self.daily_rows.clear();
         self.visible_tasks = build_visible_tasks(
             &self.workspace_tasks,
             self.filter,
@@ -238,6 +291,22 @@ impl App {
         } else if self.selected_task_idx >= self.visible_tasks.len() {
             self.selected_task_idx = self.visible_tasks.len() - 1;
         }
+    }
+
+    pub fn resolve_daily_default_workspace_id(&self, config: &DailyConfig) -> Option<String> {
+        if let Some(id) = config.default_workspace_id.as_deref() {
+            if self
+                .workspaces
+                .iter()
+                .any(|w| w.id == id && w.kind == WorkspaceKind::Regular)
+            {
+                return Some(id.to_string());
+            }
+        }
+        self.workspaces
+            .iter()
+            .find(|w| w.kind == WorkspaceKind::Regular)
+            .map(|w| w.id.clone())
     }
 
     pub fn current_workspace(&self) -> Option<&Workspace> {
@@ -274,6 +343,7 @@ impl App {
             Mode::Search => self.handle_search_key(key),
             Mode::DescriptionView => self.handle_description_view_key(key),
             Mode::DescriptionEdit => self.handle_description_edit_key(key),
+            Mode::DailyConfig => self.handle_daily_config_key(key),
         }
     }
 
@@ -324,7 +394,20 @@ impl App {
             KeyCode::Char(' ') => self.toggle_complete()?,
             KeyCode::Char('p') => self.cycle_priority()?,
             KeyCode::Char('a') => self.start_add_inline()?,
-            KeyCode::Char('A') => self.start_add_child_inline()?,
+            KeyCode::Char('A') => match self.focus {
+                FocusPane::Workspaces => self.start_add_daily_workspace_inline(),
+                FocusPane::Tasks => self.start_add_child_inline()?,
+            },
+            KeyCode::Char('c') => {
+                if self.focus == FocusPane::Workspaces {
+                    self.open_daily_config_modal();
+                }
+            }
+            KeyCode::Char('C') => {
+                if self.focus == FocusPane::Workspaces {
+                    self.set_gcal_target_workspace()?;
+                }
+            }
             KeyCode::Char('r') => self.start_rename_inline(),
             KeyCode::Char('u') => self.undo_last()?,
             KeyCode::Char('J') => self.move_item_down()?,
@@ -797,6 +880,40 @@ impl App {
                 let Some(ws) = self.current_workspace().cloned() else {
                     return Ok(());
                 };
+                if ws.kind == WorkspaceKind::Daily {
+                    let config = ws.config.unwrap_or_default();
+                    let Some(target_ws_id) = self.resolve_daily_default_workspace_id(&config)
+                    else {
+                        self.status_message = Some("No regular workspace available".to_string());
+                        return Ok(());
+                    };
+                    let insert_position = self
+                        .all_active_tasks
+                        .iter()
+                        .filter(|t| t.workspace_id == target_ws_id && t.parent_id.is_none())
+                        .map(|t| t.position)
+                        .max()
+                        .map(|p| p + 1)
+                        .unwrap_or(0);
+                    let after_visible_idx = if self.visible_tasks.is_empty() {
+                        None
+                    } else {
+                        Some(self.visible_tasks.len() - 1)
+                    };
+                    self.inline_edit = Some(InlineEditState {
+                        target: InlineTarget::CreateSiblingTask {
+                            workspace_id: target_ws_id,
+                            parent_id: None,
+                            insert_position,
+                            depth: 0,
+                            after_visible_idx,
+                            due_date: Some(self.today.format("%Y-%m-%d").to_string()),
+                        },
+                        buffer: TextBuffer::new(""),
+                    });
+                    self.mode = Mode::InlineInput;
+                    return Ok(());
+                }
                 let (parent_id, insert_position, depth, after_visible_idx) =
                     if let Some(item) = self.current_task().cloned() {
                         let last_idx = self.last_subtree_visible_idx(self.selected_task_idx);
@@ -816,6 +933,7 @@ impl App {
                         insert_position,
                         depth,
                         after_visible_idx,
+                        due_date: None,
                     },
                     buffer: TextBuffer::new(""),
                 });
@@ -840,7 +958,7 @@ impl App {
         }
 
         let insert_position = self
-            .workspace_tasks
+            .all_active_tasks
             .iter()
             .filter(|t| t.parent_id.as_deref() == Some(parent_id.as_str()))
             .map(|t| t.position)
@@ -860,6 +978,146 @@ impl App {
             buffer: TextBuffer::new(""),
         });
         self.mode = Mode::InlineInput;
+        Ok(())
+    }
+
+    fn start_add_daily_workspace_inline(&mut self) {
+        self.inline_edit = Some(InlineEditState {
+            target: InlineTarget::CreateDailyWorkspace,
+            buffer: TextBuffer::new("Daily"),
+        });
+        self.mode = Mode::InlineInput;
+    }
+
+    fn open_daily_config_modal(&mut self) {
+        let Some(ws) = self.current_workspace().cloned() else {
+            return;
+        };
+        if ws.kind != WorkspaceKind::Daily {
+            self.status_message = Some("Config is only available for Daily workspaces".to_string());
+            return;
+        }
+        self.daily_config_modal = Some(DailyConfigModalState {
+            workspace_id: ws.id,
+            workspace_name: ws.name,
+            config: ws.config.unwrap_or_default(),
+            selected_row: 0,
+        });
+        self.mode = Mode::DailyConfig;
+    }
+
+    fn set_gcal_target_workspace(&mut self) -> Result<()> {
+        let Some(ws) = self.current_workspace().cloned() else {
+            return Ok(());
+        };
+        if ws.kind != WorkspaceKind::Regular {
+            self.status_message =
+                Some("Select a regular workspace for Google Calendar".to_string());
+            return Ok(());
+        }
+        let Some(cfg_path) = self.gcal_config_path.as_ref() else {
+            self.status_message =
+                Some("Google Calendar not configured (voyage-doit gcal setup)".to_string());
+            return Ok(());
+        };
+        let Some(mut cfg) = GcalConfig::load_optional(cfg_path)? else {
+            self.status_message =
+                Some("Google Calendar not configured (voyage-doit gcal setup)".to_string());
+            return Ok(());
+        };
+        cfg.workspace_id = Some(ws.id.clone());
+        cfg.save(cfg_path)?;
+        self.gcal_target_workspace_id = Some(ws.id);
+        self.status_message = Some(format!("GCal target: {}", ws.name));
+        Ok(())
+    }
+
+    fn handle_daily_config_key(&mut self, key: KeyEvent) -> Result<()> {
+        let normalized = match key.code {
+            KeyCode::Char(c) => KeyCode::Char(normalize_ru_char(c)),
+            other => other,
+        };
+        let regular_workspaces: Vec<Workspace> = self
+            .workspaces
+            .iter()
+            .filter(|w| w.kind == WorkspaceKind::Regular)
+            .cloned()
+            .collect();
+        let total_rows = 3 + regular_workspaces.len();
+
+        let Some(modal) = &mut self.daily_config_modal else {
+            self.mode = Mode::Normal;
+            return Ok(());
+        };
+
+        match normalized {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('c') => {
+                self.daily_config_modal = None;
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if modal.selected_row + 1 < total_rows {
+                    modal.selected_row += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                modal.selected_row = modal.selected_row.saturating_sub(1);
+            }
+            KeyCode::Char(' ')
+            | KeyCode::Enter
+            | KeyCode::Char('l')
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Left => {
+                let is_left = matches!(normalized, KeyCode::Char('h') | KeyCode::Left);
+                match modal.selected_row {
+                    0 => modal.config.include_overdue = !modal.config.include_overdue,
+                    1 => modal.config.show_completed = !modal.config.show_completed,
+                    2 => {
+                        if !regular_workspaces.is_empty() {
+                            let cur_idx =
+                                modal.config.default_workspace_id.as_deref().and_then(|id| {
+                                    regular_workspaces.iter().position(|w| w.id == id)
+                                });
+                            let next_idx = match (cur_idx, is_left) {
+                                (None, false) => Some(0),
+                                (None, true) => Some(regular_workspaces.len() - 1),
+                                (Some(i), false) => {
+                                    if i + 1 < regular_workspaces.len() {
+                                        Some(i + 1)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                (Some(0), true) => None,
+                                (Some(i), true) => Some(i - 1),
+                            };
+                            modal.config.default_workspace_id =
+                                next_idx.map(|i| regular_workspaces[i].id.clone());
+                        }
+                    }
+                    idx => {
+                        if let Some(ws) = regular_workspaces.get(idx - 3) {
+                            if let Some(pos) = modal
+                                .config
+                                .excluded_workspace_ids
+                                .iter()
+                                .position(|id| id == &ws.id)
+                            {
+                                modal.config.excluded_workspace_ids.remove(pos);
+                            } else {
+                                modal.config.excluded_workspace_ids.push(ws.id.clone());
+                            }
+                        }
+                    }
+                }
+                let ws_id = modal.workspace_id.clone();
+                let cfg = modal.config.clone();
+                self.db.update_workspace_config(&ws_id, &cfg)?;
+                self.reload()?;
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -923,6 +1181,27 @@ impl App {
                     self.reload()?;
                 }
             }
+            InlineTarget::CreateDailyWorkspace => {
+                let pos = self
+                    .workspaces
+                    .iter()
+                    .map(|w| w.position)
+                    .max()
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+                let created = self.db.create_workspace_with_kind(
+                    text,
+                    pos,
+                    WorkspaceKind::Daily,
+                    Some(&DailyConfig::default()),
+                )?;
+                self.reload()?;
+                if let Some(idx) = self.workspaces.iter().position(|w| w.id == created.id) {
+                    self.selected_workspace_idx = idx;
+                    self.selected_task_idx = 0;
+                    self.reload()?;
+                }
+            }
             InlineTarget::RenameWorkspace {
                 workspace_id,
                 prev_name,
@@ -940,6 +1219,7 @@ impl App {
                 workspace_id,
                 parent_id,
                 insert_position,
+                due_date,
                 ..
             } => {
                 self.db.shift_sibling_positions_from(
@@ -953,6 +1233,10 @@ impl App {
                     title: text.to_string(),
                     position: insert_position,
                 })?;
+                if due_date.is_some() {
+                    self.db
+                        .set_task_due(&created.id, due_date.as_deref(), None)?;
+                }
                 self.reload()?;
                 self.select_task_by_id(&created.id);
             }
@@ -992,13 +1276,18 @@ impl App {
     fn delete_selected(&mut self) -> Result<()> {
         match self.focus {
             FocusPane::Workspaces => {
-                if self.workspaces.len() <= 1 {
-                    self.status_message = Some("Cannot delete last workspace".to_string());
-                    return Ok(());
-                }
                 let Some(ws) = self.current_workspace().cloned() else {
                     return Ok(());
                 };
+                let regular_count = self
+                    .workspaces
+                    .iter()
+                    .filter(|w| w.kind == WorkspaceKind::Regular)
+                    .count();
+                if ws.kind == WorkspaceKind::Regular && regular_count <= 1 {
+                    self.status_message = Some("Cannot delete last workspace".to_string());
+                    return Ok(());
+                }
                 self.db.soft_delete_workspace(&ws.id)?;
                 self.undo_stack.push(UndoAction::DeleteWorkspace {
                     workspace_id: ws.id,
@@ -1135,6 +1424,13 @@ impl App {
                 self.reload()?;
             }
             FocusPane::Tasks => {
+                if self
+                    .current_workspace()
+                    .is_some_and(|w| w.kind == WorkspaceKind::Daily)
+                {
+                    self.status_message = Some("Cannot reorder in Daily view".to_string());
+                    return Ok(());
+                }
                 if self.sort != SortMode::Manual {
                     self.status_message = Some("Reorder requires Manual sort".to_string());
                     return Ok(());
@@ -1263,8 +1559,8 @@ mod tests {
         app.handle_key(key(KeyCode::Char('ф'))).unwrap(); // RU 'a'
         type_text(&mut app, "Work");
         app.handle_key(key(KeyCode::Enter)).unwrap();
-        assert_eq!(app.workspaces.len(), 2);
-        assert_eq!(app.workspaces[1].name, "Work");
+        assert_eq!(app.workspaces.len(), 3);
+        assert_eq!(app.workspaces[2].name, "Work");
     }
 
     #[test]
@@ -1293,7 +1589,7 @@ mod tests {
         app.handle_key(key(KeyCode::Tab)).unwrap();
         app.handle_key(key(KeyCode::Char('d'))).unwrap();
         app.handle_key(key(KeyCode::Char('d'))).unwrap();
-        assert_eq!(app.workspaces.len(), 1);
+        assert_eq!(app.workspaces.len(), 2);
         assert_eq!(
             app.status_message.as_deref(),
             Some("Cannot delete last workspace")
@@ -1576,5 +1872,128 @@ mod tests {
         app.handle_key(key(KeyCode::Char('S'))).unwrap();
         assert_eq!(app.gcal_status, GcalStatus::Syncing);
         assert_eq!(rx.try_recv().unwrap(), SyncCommand::SyncNow);
+    }
+
+    #[test]
+    fn daily_workspace_aggregates_creates_today_task_and_allows_delete() {
+        let db = Database::open_in_memory().unwrap();
+        let inbox = db.list_workspaces().unwrap()[0].clone();
+        let work = db.create_workspace("Work", 2).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+
+        let t1 = db
+            .create_task(&NewTask {
+                workspace_id: inbox.id.clone(),
+                parent_id: None,
+                title: "Inbox today".into(),
+                position: 0,
+            })
+            .unwrap();
+        db.set_task_due(&t1.id, Some("2026-12-10"), None).unwrap();
+
+        let t2 = db
+            .create_task(&NewTask {
+                workspace_id: work.id.clone(),
+                parent_id: None,
+                title: "Work overdue".into(),
+                position: 0,
+            })
+            .unwrap();
+        db.set_task_due(&t2.id, Some("2026-12-08"), None).unwrap();
+
+        let mut app = App::new_with_today(db, today).unwrap();
+        // Switch to Daily workspace (index 1)
+        app.handle_key(key(KeyCode::Tab)).unwrap();
+        app.handle_key(key(KeyCode::Char('j'))).unwrap();
+        assert_eq!(app.current_workspace().unwrap().kind, WorkspaceKind::Daily);
+        assert_eq!(app.visible_tasks.len(), 2);
+        assert_eq!(app.visible_tasks[0].task.title, "Inbox today");
+        assert_eq!(app.visible_tasks[1].task.title, "Work overdue");
+
+        // Create a task from Daily -> goes into default regular workspace (Inbox) with today's due_date
+        app.handle_key(key(KeyCode::Tab)).unwrap();
+        app.handle_key(key(KeyCode::Char('a'))).unwrap();
+        type_text(&mut app, "Daily added");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.visible_tasks.len(), 3);
+        let added = app
+            .visible_tasks
+            .iter()
+            .find(|i| i.task.title == "Daily added")
+            .unwrap();
+        assert_eq!(added.task.workspace_id, inbox.id);
+        assert_eq!(added.task.due_date.as_deref(), Some("2026-12-10"));
+
+        // Deleting Daily workspace is allowed even if it's the only Daily workspace
+        app.handle_key(key(KeyCode::Tab)).unwrap();
+        app.handle_key(key(KeyCode::Char('d'))).unwrap();
+        app.handle_key(key(KeyCode::Char('d'))).unwrap();
+        assert!(!app
+            .workspaces
+            .iter()
+            .any(|w| w.kind == WorkspaceKind::Daily));
+
+        // Re-create Daily workspace via A in Workspaces pane, then configure via c
+        app.handle_key(key(KeyCode::Char('A'))).unwrap();
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert!(app
+            .workspaces
+            .iter()
+            .any(|w| w.kind == WorkspaceKind::Daily));
+        assert_eq!(app.current_workspace().unwrap().kind, WorkspaceKind::Daily);
+
+        app.handle_key(key(KeyCode::Char('c'))).unwrap();
+        assert_eq!(app.mode, Mode::DailyConfig);
+        // Toggle include_overdue (row 0)
+        app.handle_key(key(KeyCode::Char(' '))).unwrap();
+        assert!(
+            !app.current_workspace()
+                .unwrap()
+                .config
+                .as_ref()
+                .unwrap()
+                .include_overdue
+        );
+        // Close modal
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn set_gcal_target_workspace_hotkey_updates_config_and_rejects_daily() {
+        let db = Database::open_in_memory().unwrap();
+        let work = db.create_workspace("Work", 2).unwrap();
+        let mut app = App::new(db).unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "voyage_doit_test_gcal_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let cfg = GcalConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.save(&tmp).unwrap();
+        app.attach_gcal_config(tmp.clone()).unwrap();
+
+        // Focus Workspaces -> move to Daily (index 1), pressing 'C' should be rejected
+        app.handle_key(key(KeyCode::Tab)).unwrap();
+        app.handle_key(key(KeyCode::Char('j'))).unwrap();
+        app.handle_key(key(KeyCode::Char('C'))).unwrap();
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Select a regular workspace for Google Calendar")
+        );
+
+        // Move to Work (index 2), pressing 'C' updates gcal.json
+        app.handle_key(key(KeyCode::Char('j'))).unwrap();
+        app.handle_key(key(KeyCode::Char('C'))).unwrap();
+        assert_eq!(
+            app.gcal_target_workspace_id.as_deref(),
+            Some(work.id.as_str())
+        );
+        let reloaded = GcalConfig::load_optional(&tmp).unwrap().unwrap();
+        assert_eq!(reloaded.workspace_id.as_deref(), Some(work.id.as_str()));
+        let _ = std::fs::remove_file(&tmp);
     }
 }
